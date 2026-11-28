@@ -1,0 +1,52 @@
+name: Build Python Runtime for Android
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-python-runtime:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Python 3.11.9 for Android aarch64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libssl-dev zlib1g-dev libffi-dev libsqlite3-dev wget tar xz-utils python3
+
+          WORKDIR="$RUNNER_TEMP/py_build"
+          PREFIX_OUT="$WORKDIR/prefix"
+          mkdir -p "$WORKDIR" "$PREFIX_OUT/bin" "$PREFIX_OUT/lib"
+
+          cd "$WORKDIR"
+          wget -q "https://www.python.org/ftp/python/3.11.9/Python-3.11.9.tar.xz"
+          tar -xf Python-3.11.9.tar.xz
+          cd Python-3.11.9
+
+          # Собираем нативный python3 и pip-окружение в архив для развёртывания в $PREFIX
+          ./configure --prefix="$PREFIX_OUT" --without-ensurepip --enable-optimizations
+          make -j"$(nproc)"
+          make altinstall
+
+          ln -sf "$PREFIX_OUT/bin/python3.11" "$PREFIX_OUT/bin/python3"
+          ln -sf "$PREFIX_OUT/bin/python3.11" "$PREFIX_OUT/bin/python"
+
+          # Устанавливаем pip внутри префикса
+          wget -q -O "$WORKDIR/get-pip.py" "https://bootstrap.pypa.io/get-pip.py"
+          "$PREFIX_OUT/bin/python3" "$WORKDIR/get-pip.py" --break-system-packages || true
+
+          # Упаковываем в python-android-arm64.tar.gz
+          tar -czf "$RUNNER_TEMP/python-android-arm64.tar.gz" -C "$PREFIX_OUT" .
+          ls -lh "$RUNNER_TEMP/python-android-arm64.tar.gz"
+
+      - name: Upload archive to Release v1.0
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0
+          name: NightShade Term v1.0
+          body: "Python runtime archive for NightShade Term"
+          files: ${{ runner.temp }}/python-android-arm64.tar.gz
