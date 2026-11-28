@@ -5,9 +5,12 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.ParcelFileDescriptor
+import android.provider.Settings
 import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
@@ -51,6 +54,7 @@ class MainActivity : AppCompatActivity() {
         val depends: List<String>
     )
 
+    private lateinit var headerView: TextView
     private lateinit var outputView: TextView
     private lateinit var scrollView: ScrollView
     private lateinit var inputField: EditText
@@ -89,6 +93,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         requestNotificationPermissionIfNeeded()
+        requestStoragePermissionsIfNeeded()
 
         homeDir = File(filesDir, "home").apply { mkdirs() }
         prefixDir = File(filesDir, "usr").apply { mkdirs() }
@@ -105,7 +110,7 @@ class MainActivity : AppCompatActivity() {
                 "  - Auto py deps       : py-deps <script.py>\n" +
                 "  - Repos              : repo-list, repo-add <url>, py-repo-add <url>\n\n" +
                 "Files, tabs & background:\n" +
-                "  - Open / edit file   : open <file>, append <file> <line>\n" +
+                "  - Navigation & files : cd <dir>, open <file>, append <file> <line>\n" +
                 "  - Run Python (auto-fix missing libs): python main.py / runpy main.py / actpy main.py\n" +
                 "  - Task tabs          : tab-new, tab-rename <name>, tab-1..9\n" +
                 "  - WakeLock           : wakelock-on, wakelock-off (or notification button)\n" +
@@ -133,15 +138,15 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(bgBlack)
         }
 
-        val header = TextView(this).apply {
-            text = "  ${getString(R.string.app_name)} by vyacheslav20k  |  ~/"
+        headerView = TextView(this).apply {
             setTextColor(accentPurple)
             setBackgroundColor(barPurple)
             typeface = Typeface.MONOSPACE
             textSize = 13f
             setPadding(16, 16, 16, 12)
         }
-        root.addView(header)
+        updateHeaderText()
+        root.addView(headerView)
 
         val tabScroll = HorizontalScrollView(this).apply {
             setBackgroundColor(tabInactive)
@@ -285,6 +290,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateHeaderText() {
+        val dirPath = currentTab().currentDir.ifEmpty { homeDir.absolutePath }
+        val displayDir = if (dirPath == homeDir.absolutePath) "~/" else dirPath
+        headerView.text = "  ${getString(R.string.app_name)} by vyacheslav20k  |  $displayDir"
+    }
+
     private fun initShellEnvironment() {
         val envCmd =
             "export HOME='${homeDir.absolutePath}' " +
@@ -310,6 +321,35 @@ class MainActivity : AppCompatActivity() {
                     arrayOf(Manifest.permission.POST_NOTIFICATIONS),
                     1001
                 )
+            }
+        }
+    }
+
+    private fun requestStoragePermissionsIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (!Environment.isExternalStorageManager()) {
+                try {
+                    val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                        data = Uri.parse("package:$packageName")
+                    }
+                    startActivity(intent)
+                } catch (_: Exception) {
+                }
+            }
+        } else {
+            val needed = mutableListOf<String>()
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                needed.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            }
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                needed.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            }
+            if (needed.isNotEmpty()) {
+                ActivityCompat.requestPermissions(this, needed.toTypedArray(), 1002)
             }
         }
     }
@@ -366,6 +406,7 @@ class MainActivity : AppCompatActivity() {
         val barPurple = Color.parseColor("#1B122B")
         val tabInactive = Color.parseColor("#150E22")
         rebuildTabsBar(accentPurple, barPurple, tabInactive)
+        updateHeaderText()
         outputView.text = tabs[activeTabIndex].log.toString()
         scrollView.post { scrollView.fullScroll(ScrollView.FOCUS_DOWN) }
     }
@@ -392,6 +433,32 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { createNewTab() }
         }
         tabContainer.addView(addBtn)
+    }
+
+    private fun handleCdCommand(arg: String) {
+        val baseDir = File(currentTab().currentDir.ifEmpty { homeDir.absolutePath })
+        val target = when {
+            arg.isEmpty() || arg == "~" -> homeDir
+            arg.startsWith("~/") -> File(homeDir, arg.removePrefix("~/"))
+            arg.startsWith("/") -> File(arg)
+            else -> File(baseDir, arg)
+        }
+        val canonical = try {
+            target.canonicalFile
+        } catch (_: Exception) {
+            target.absoluteFile
+        }
+        if (!canonical.exists()) {
+            appendLog("[cd] No such directory: ${canonical.absolutePath}\n")
+            return
+        }
+        if (!canonical.isDirectory) {
+            appendLog("[cd] Not a directory: ${canonical.absolutePath}\n")
+            return
+        }
+        currentTab().currentDir = canonical.absolutePath
+        updateHeaderText()
+        sendRaw("cd '${canonical.absolutePath}'\n".toByteArray(Charsets.UTF_8))
     }
 
     private fun handlePkgCommand(argLine: String) {
@@ -442,6 +509,11 @@ class MainActivity : AppCompatActivity() {
         appendLog("$ $trimmed\n")
 
         when {
+            trimmed == "cd" || trimmed.startsWith("cd ") -> {
+                val arg = if (trimmed == "cd") "" else trimmed.removePrefix("cd ").trim()
+                handleCdCommand(arg)
+                return
+            }
             trimmed == "wakelock-on" -> {
                 setWakeLockFromCommand(true)
                 return
@@ -719,7 +791,7 @@ class MainActivity : AppCompatActivity() {
                         "  Python auto-deps run : python main.py / runpy <file.py> / actpy <file.py>\n" +
                         "  WakeLock & Session   : wakelock-on, wakelock-off (also in notification bar)\n" +
                         "  Tabs                 : tab-new, tab-rename <name>, tab-1..9\n" +
-                        "  Files                : open <file>, append <file> <text>, venv-on\n" +
+                        "  Navigation & files   : cd <dir>, open <file>, append <file> <text>, venv-on\n" +
                         "  Repos & Deps         : pkg install <pkg...>, pkg-all <filter>, pkg-install <pkg>, pip install <pkg>, py-install <pkg> [repo], py-deps <file.py>, pkg-clean\n" +
                         "  Aliases              : alias-add <name> <cmd>, alias-run <name>, alias-list\n" +
                         "  Snippets             : snip-save <name> <code>, snip-paste <name> <file>, snip-list\n" +
@@ -774,6 +846,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun runPythonWithAutoInstall(scriptSpec: String, makeExecutable: Boolean) {
         val originTab = activeTabIndex
+        val workDir = File(currentTab().currentDir.ifEmpty { homeDir.absolutePath })
         thread {
             val scriptFileName = scriptSpec.trim().split(Regex("\\s+")).firstOrNull().orEmpty()
             if (makeExecutable && scriptFileName.isNotEmpty()) {
@@ -796,9 +869,9 @@ class MainActivity : AppCompatActivity() {
                     "/system/bin/sh", "-c",
                     "export PATH='${prefixDir.absolutePath}/bin:/system/bin:/system/xbin' " +
                         "LD_LIBRARY_PATH='${prefixDir.absolutePath}/lib' " +
-                        "HOME='${homeDir.absolutePath}' PYTHONUNBUFFERED=1; $pyBin -u $scriptSpec"
+                        "HOME='${homeDir.absolutePath}' TMPDIR='${prefixDir.absolutePath}/tmp' PYTHONUNBUFFERED=1; $pyBin -u $scriptSpec"
                 )
-                    .directory(homeDir)
+                    .directory(if (workDir.exists()) workDir else homeDir)
                     .redirectErrorStream(true)
                     .start()
 
@@ -830,7 +903,7 @@ class MainActivity : AppCompatActivity() {
                             "/system/bin/sh", "-c",
                             "export PATH='${prefixDir.absolutePath}/bin:/system/bin:/system/xbin' " +
                                 "LD_LIBRARY_PATH='${prefixDir.absolutePath}/lib' " +
-                                "HOME='${homeDir.absolutePath}'; " +
+                                "HOME='${homeDir.absolutePath}' TMPDIR='${prefixDir.absolutePath}/tmp'; " +
                                 "$pyBin -m pip install --break-system-packages --index-url \"$primaryIndex\" $extraIndexes \"$pipPkg\""
                         ).redirectErrorStream(true).start()
 
@@ -866,6 +939,7 @@ class MainActivity : AppCompatActivity() {
             "\n[SysInfo — NightShade Term by vyacheslav20k]\n" +
                 "  Home:   ${homeDir.absolutePath}\n" +
                 "  Prefix: ${prefixDir.absolutePath}\n" +
+                "  Cwd:    ${currentTab().currentDir}\n" +
                 "  Tabs:   ${tabs.size} (active: ${currentTab().title})\n" +
                 "  WakeLock: ${if (TermuxStyleService.isWakeLockHeld) "HELD" else "OFF"}\n" +
                 "  Heap:   ${usedMb}MB / ${maxMb}MB\n" +
@@ -887,6 +961,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun installPythonPackageFromRepos(pkgSpec: String, customRepo: String?) {
+        val originTab = activeTabIndex
         val mirrors = if (!customRepo.isNullOrBlank()) {
             listOf(customRepo.trim().trimEnd('/')) + pyRepoUrls
         } else {
@@ -894,9 +969,43 @@ class MainActivity : AppCompatActivity() {
         }
         val primaryIndex = mirrors.first()
         val extraIndexes = mirrors.drop(1).joinToString(" ") { "--extra-index-url \"$it\"" }
-        val cmd = "python3 -m pip install --break-system-packages --index-url \"$primaryIndex\" $extraIndexes $pkgSpec"
-        appendLog("[PyRepo] Installing '$pkgSpec' via mirrors...\n")
-        sendRaw((cmd + "\n").toByteArray(Charsets.UTF_8))
+        val pyBin = if (File("${prefixDir.absolutePath}/bin/python3").exists()) {
+            "${prefixDir.absolutePath}/bin/python3"
+        } else {
+            "python3"
+        }
+
+        appendToTab(originTab, "[PyRepo] Installing '$pkgSpec' via mirrors...\n")
+        thread {
+            try {
+                val cmd =
+                    "export PATH='${prefixDir.absolutePath}/bin:/system/bin:/system/xbin' " +
+                        "LD_LIBRARY_PATH='${prefixDir.absolutePath}/lib' " +
+                        "HOME='${homeDir.absolutePath}' TMPDIR='${prefixDir.absolutePath}/tmp'; " +
+                        "if ! command -v \"$pyBin\" >/dev/null 2>&1; then " +
+                        "  echo '[pip] ERROR: python3 not found in PATH or PREFIX/bin. Run: pkg install python'; " +
+                        "  exit 127; " +
+                        "fi; " +
+                        "\"$pyBin\" -m pip install --break-system-packages --index-url \"$primaryIndex\" $extraIndexes $pkgSpec"
+
+                val proc = ProcessBuilder("/system/bin/sh", "-c", cmd)
+                    .directory(homeDir)
+                    .redirectErrorStream(true)
+                    .start()
+
+                proc.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                    var line: String?
+                    while (reader.readLine().also { line = it } != null) {
+                        val clean = line!!.replace(Regex("\u001B\\[[;\\d]*[A-Za-z]"), "")
+                        appendToTab(originTab, "[pip] $clean\n")
+                    }
+                }
+                val code = proc.waitFor()
+                appendToTab(originTab, "[PyRepo] Finished with exit code $code.\n")
+            } catch (e: Exception) {
+                appendToTab(originTab, "[PyRepo] Error: ${e.message}\n")
+            }
+        }
     }
 
     private fun installPythonDepsFromFile(fileArg: String) {
@@ -930,7 +1039,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun resolveFile(pathArg: String): File {
         val f = File(pathArg)
-        return if (f.isAbsolute) f else File(homeDir, pathArg)
+        if (f.isAbsolute) return f
+        val baseDir = File(currentTab().currentDir.ifEmpty { homeDir.absolutePath })
+        return File(baseDir, pathArg)
     }
 
     private fun openFileInTerminal(pathArg: String) {
