@@ -1,7 +1,11 @@
 package com.nightshade.term
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.os.Build
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.view.KeyEvent
@@ -13,6 +17,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -82,6 +88,8 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        requestNotificationPermissionIfNeeded()
+
         homeDir = File(filesDir, "home").apply { mkdirs() }
         prefixDir = File(filesDir, "usr").apply { mkdirs() }
         File(prefixDir, "bin").mkdirs()
@@ -93,10 +101,11 @@ class MainActivity : AppCompatActivity() {
                 "  - Install py lib     : py-install <package> [repo_url]\n" +
                 "  - Auto py deps       : py-deps <script.py>\n" +
                 "  - Repos              : repo-list, repo-add <url>, py-repo-add <url>\n\n" +
-                "Files, tabs & scripts:\n" +
+                "Files, tabs & background:\n" +
                 "  - Open / edit file   : open <file>, append <file> <line>\n" +
                 "  - Run Python (auto-fix missing libs): python main.py / runpy main.py / actpy main.py\n" +
                 "  - Task tabs          : tab-new, tab-rename <name>, tab-1..9\n" +
+                "  - WakeLock           : wakelock-on, wakelock-off (or notification button)\n" +
                 "  - Full help          : lang-help\n\n" +
                 "~ $ "
 
@@ -107,6 +116,8 @@ class MainActivity : AppCompatActivity() {
                 currentDir = homeDir.absolutePath
             )
         )
+
+        syncSessionNotification()
 
         val bgBlack = Color.parseColor("#0D0A14")
         val barPurple = Color.parseColor("#1B122B")
@@ -157,7 +168,6 @@ class MainActivity : AppCompatActivity() {
         scrollView.addView(outputView)
         root.addView(scrollView)
 
-        // Панель быстрых клавиш как в Termux
         val quickBar = HorizontalScrollView(this).apply {
             setBackgroundColor(barPurple)
         }
@@ -270,6 +280,37 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    1001
+                )
+            }
+        }
+    }
+
+    private fun syncSessionNotification() {
+        val intent = Intent(this, TermuxStyleService::class.java).apply {
+            action = TermuxStyleService.ACTION_START_OR_UPDATE
+            putExtra(TermuxStyleService.EXTRA_SESSION_COUNT, tabs.size)
+        }
+        ContextCompat.startForegroundService(this, intent)
+    }
+
+    private fun setWakeLockFromCommand(enable: Boolean) {
+        val intent = Intent(this, TermuxStyleService::class.java).apply {
+            action = TermuxStyleService.ACTION_SET_WAKELOCK
+            putExtra(TermuxStyleService.EXTRA_WAKELOCK_STATE, enable)
+        }
+        ContextCompat.startForegroundService(this, intent)
+        appendLog(if (enable) "[WakeLock] Acquired WakeLock.\n" else "[WakeLock] Released WakeLock.\n")
+    }
+
     override fun onDestroy() {
         stopWatchTask()
         watchScheduler.shutdownNow()
@@ -294,6 +335,7 @@ class MainActivity : AppCompatActivity() {
                 currentDir = homeDir.absolutePath
             )
         )
+        syncSessionNotification()
         switchToTab(tabs.size - 1)
     }
 
@@ -341,6 +383,14 @@ class MainActivity : AppCompatActivity() {
         appendLog("$ $trimmed\n")
 
         when {
+            trimmed == "wakelock-on" -> {
+                setWakeLockFromCommand(true)
+                return
+            }
+            trimmed == "wakelock-off" -> {
+                setWakeLockFromCommand(false)
+                return
+            }
             trimmed == "tab-new" -> {
                 createNewTab()
                 return
@@ -593,6 +643,7 @@ class MainActivity : AppCompatActivity() {
                 appendLog(
                     "\n[NightShade Term by vyacheslav20k — Full Help]\n" +
                         "  Python auto-deps run : python main.py / runpy <file.py> / actpy <file.py>\n" +
+                        "  WakeLock & Session   : wakelock-on, wakelock-off (also in notification bar)\n" +
                         "  Tabs                 : tab-new, tab-rename <name>, tab-1..9\n" +
                         "  Files                : open <file>, append <file> <text>, venv-on\n" +
                         "  Repos & Deps         : pkg-install <pkg>, py-install <pkg> [repo], py-deps <file.py>, pkg-clean\n" +
@@ -732,6 +783,7 @@ class MainActivity : AppCompatActivity() {
                 "  Home:   ${homeDir.absolutePath}\n" +
                 "  Prefix: ${prefixDir.absolutePath}\n" +
                 "  Tabs:   ${tabs.size} (active: ${currentTab().title})\n" +
+                "  WakeLock: ${if (TermuxStyleService.isWakeLockHeld) "HELD" else "OFF"}\n" +
                 "  Heap:   ${usedMb}MB / ${maxMb}MB\n" +
                 "  Storage free: ${freeSpaceMb}MB\n\n"
         )
