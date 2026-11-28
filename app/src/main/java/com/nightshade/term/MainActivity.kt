@@ -25,11 +25,13 @@ import androidx.core.content.ContextCompat
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
 import kotlin.concurrent.thread
 
 class MainActivity : AppCompatActivity() {
@@ -93,7 +95,6 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         requestNotificationPermissionIfNeeded()
-        requestStoragePermissionsIfNeeded()
 
         homeDir = File(filesDir, "home").apply { mkdirs() }
         prefixDir = File(filesDir, "usr").apply { mkdirs() }
@@ -265,6 +266,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(inputRow)
 
         setContentView(root)
+        requestStoragePermissionsIfNeeded()
 
         val res = try {
             createSubprocess("/system/bin/sh", homeDir.absolutePath, prefixDir.absolutePath)
@@ -344,12 +346,23 @@ class MainActivity : AppCompatActivity() {
     private fun requestStoragePermissionsIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             if (!Environment.isExternalStorageManager()) {
-                try {
-                    val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
-                        data = Uri.parse("package:$packageName")
+                window.decorView.post {
+                    val intents = listOf(
+                        Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                            data = Uri.parse("package:$packageName")
+                        },
+                        Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
+                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                            data = Uri.parse("package:$packageName")
+                        }
+                    )
+                    for (intent in intents) {
+                        try {
+                            startActivity(intent)
+                            break
+                        } catch (_: Exception) {
+                        }
                     }
-                    startActivity(intent)
-                } catch (_: Exception) {
                 }
             }
         } else {
@@ -365,7 +378,9 @@ class MainActivity : AppCompatActivity() {
                 needed.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             }
             if (needed.isNotEmpty()) {
-                ActivityCompat.requestPermissions(this, needed.toTypedArray(), 1002)
+                window.decorView.post {
+                    ActivityCompat.requestPermissions(this, needed.toTypedArray(), 1002)
+                }
             }
         }
     }
@@ -582,6 +597,19 @@ class MainActivity : AppCompatActivity() {
         when {
             trimmed == "setup-py" || trimmed == "py-setup" -> {
                 setupPythonEnvironment()
+                return
+            }
+            trimmed == "perm-storage" -> {
+                requestStoragePermissionsIfNeeded()
+                return
+            }
+            trimmed == "python" || trimmed == "python3" -> {
+                val pyBin = findPythonBinary()
+                if (pyBin != null) {
+                    runDirectShellCommand("'$pyBin' --version")
+                } else {
+                    appendLog("[PyRunner] Python not found. Run 'setup-py' or 'pkg install python' first.\n")
+                }
                 return
             }
             trimmed == "cd" || trimmed.startsWith("cd ") -> {
@@ -867,7 +895,7 @@ class MainActivity : AppCompatActivity() {
                         "  Python auto-deps run : python main.py / runpy <file.py> / actpy <file.py>\n" +
                         "  WakeLock & Session   : wakelock-on, wakelock-off (also in notification bar)\n" +
                         "  Tabs                 : tab-new, tab-rename <name>, tab-1..9\n" +
-                        "  Navigation & files   : cd <dir>, open <file>, append <file> <text>, venv-on\n" +
+                        "  Navigation & files   : cd <dir>, open <file>, append <file> <text>, venv-on, perm-storage\n" +
                         "  Repos & Deps         : pkg install <pkg...>, pkg-all <filter>, pkg-install <pkg>, pip install <pkg>, py-install <pkg> [repo], py-deps <file.py>, pkg-clean\n" +
                         "  Aliases              : alias-add <name> <cmd>, alias-run <name>, alias-list\n" +
                         "  Snippets             : snip-save <name> <code>, snip-paste <name> <file>, snip-list\n" +
@@ -1267,6 +1295,105 @@ class MainActivity : AppCompatActivity() {
         return result
     }
 
+    private fun extractDataTarFromDeb(debFile: File, targetDir: File): File? {
+        debFile.inputStream().buffered().use { input ->
+            val magic = ByteArray(8)
+            if (input.readNBytesExact(magic) != 8) return null
+            if (String(magic, Charsets.US_ASCII) != "!<arch>\n") return null
+
+            val header = ByteArray(60)
+            while (true) {
+                val hRead = input.readNBytesExact(header)
+                if (hRead < 60) break
+
+                val rawName = String(header, 0, 16, Charsets.US_ASCII).trim().removeSuffix("/")
+                val sizeStr = String(header, 48, 10, Charsets.US_ASCII).trim()
+                val fileSize = sizeStr.toLongOrNull() ?: break
+
+                if (rawName.startsWith("data.tar.")) {
+                    val outTar = File(targetDir, rawName)
+                    var remaining = fileSize
+                    val buf = ByteArray(8192)
+                    FileOutputStream(outTar).use { out ->
+                        while (remaining > 0) {
+                            val toRead = minOf(remaining, buf.size.toLong()).toInt()
+                            val n = input.read(buf, 0, toRead)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            remaining -= n
+                        }
+                    }
+                    if (fileSize % 2L != 0L) {
+                        input.skip(1)
+                    }
+                    return outTar
+                } else {
+                    var toSkip = fileSize + (if (fileSize % 2L != 0L) 1L else 0L)
+                    while (toSkip > 0) {
+                        val skipped = input.skip(toSkip)
+                        if (skipped <= 0) {
+                            if (input.read() == -1) break
+                            toSkip -= 1
+                        } else {
+                            toSkip -= skipped
+                        }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun InputStream.readNBytesExact(dest: ByteArray): Int {
+        var total = 0
+        while (total < dest.size) {
+            val n = read(dest, total, dest.size - total)
+            if (n < 0) return if (total == 0) 0 else total
+            total += n
+        }
+        return total
+    }
+
+    private fun decompressTarStream(dataTar: File, outTar: File, targetTab: Int): Boolean {
+        return try {
+            when {
+                dataTar.name.endsWith(".gz") -> {
+                    GZIPInputStream(dataTar.inputStream().buffered()).use { gzIn ->
+                        FileOutputStream(outTar).use { out ->
+                            gzIn.copyTo(out)
+                        }
+                    }
+                    true
+                }
+                dataTar.name.endsWith(".xz") -> {
+                    val cls = Class.forName("org.tukaani.xz.XZInputStream")
+                    val ctor = cls.getConstructor(InputStream::class.java)
+                    val xzStream = ctor.newInstance(dataTar.inputStream().buffered()) as InputStream
+                    xzStream.use { xzIn ->
+                        FileOutputStream(outTar).use { out ->
+                            xzIn.copyTo(out)
+                        }
+                    }
+                    true
+                }
+                dataTar.name.endsWith(".tar") -> {
+                    dataTar.copyTo(outTar, overwrite = true)
+                    true
+                }
+                else -> {
+                    appendToTab(targetTab, "[Repo] Unsupported archive compression: ${dataTar.name}\n")
+                    false
+                }
+            }
+        } catch (_: ClassNotFoundException) {
+            appendToTab(targetTab, "[Repo] Missing org.tukaani:xz dependency for ${dataTar.name}\n")
+            false
+        } catch (e: Exception) {
+            appendToTab(targetTab, "[Repo] Decompress error (${dataTar.name}): ${e.message}\n")
+            false
+        }
+    }
+
     private fun unpackArchiveToPrefix(archiveFile: File, workDir: File, targetTab: Int) {
         try {
             appendToTab(targetTab, "[Repo] Unpacking ${archiveFile.name} into ${prefixDir.absolutePath}...\n")
@@ -1275,40 +1402,54 @@ class MainActivity : AppCompatActivity() {
                     deleteRecursively()
                     mkdirs()
                 }
-                val arProc = ProcessBuilder(
-                    "/system/bin/sh", "-c",
-                    "cd '${extractDir.absolutePath}' && ar -x '${archiveFile.absolutePath}' 2>/dev/null || true"
-                ).redirectErrorStream(true).start()
-                arProc.waitFor()
 
-                val dataTar = extractDir.listFiles()?.firstOrNull { it.name.startsWith("data.tar.") }
-                if (dataTar != null) {
-                    val stagedDir = File(extractDir, "staged").apply { mkdirs() }
-                    val tarFlags = when {
-                        dataTar.name.endsWith(".xz") -> "-xJf"
-                        dataTar.name.endsWith(".gz") -> "-xzf"
-                        dataTar.name.endsWith(".zst") -> "--zstd -xf"
-                        else -> "-xf"
-                    }
-                    val untar = ProcessBuilder(
-                        "/system/bin/sh", "-c",
-                        "tar $tarFlags '${dataTar.absolutePath}' -C '${stagedDir.absolutePath}' 2>/dev/null || true"
-                    ).redirectErrorStream(true).start()
-                    untar.waitFor()
-
-                    val termuxUsr = File(stagedDir, "data/data/com.termux/files/usr")
-                    val sourceRoot = if (termuxUsr.exists()) termuxUsr else stagedDir
-                    ProcessBuilder(
-                        "/system/bin/sh", "-c",
-                        "cp -rn '${sourceRoot.absolutePath}/.' '${prefixDir.absolutePath}/' 2>/dev/null || " +
-                            "cp -r '${sourceRoot.absolutePath}/.' '${prefixDir.absolutePath}/' 2>/dev/null || true"
-                    ).redirectErrorStream(true).start().waitFor()
+                val dataTar = extractDataTarFromDeb(archiveFile, extractDir)
+                if (dataTar == null) {
+                    appendToTab(targetTab, "[Repo] No data.tar.* entry found in ${archiveFile.name}\n")
+                    extractDir.deleteRecursively()
+                    return
                 }
+
+                val stagedDir = File(extractDir, "staged").apply { mkdirs() }
+                val rawTarFile = File(extractDir, "uncompressed_data.tar")
+                if (!decompressTarStream(dataTar, rawTarFile, targetTab)) {
+                    extractDir.deleteRecursively()
+                    return
+                }
+
+                val untar = ProcessBuilder(
+                    "/system/bin/tar", "-xf", rawTarFile.absolutePath, "-C", stagedDir.absolutePath
+                ).redirectErrorStream(true).start()
+                val untarOut = untar.inputStream.bufferedReader(Charsets.UTF_8).readText().trim()
+                val untarCode = untar.waitFor()
+                if (untarCode != 0) {
+                    appendToTab(targetTab, "[Repo] tar failed ($untarCode): $untarOut\n")
+                    extractDir.deleteRecursively()
+                    return
+                }
+
+                val termuxUsr = File(stagedDir, "data/data/com.termux/files/usr")
+                val sourceRoot = if (termuxUsr.exists()) termuxUsr else stagedDir
+                val cpProc = ProcessBuilder(
+                    "/system/bin/sh", "-c",
+                    "cp -rn '${sourceRoot.absolutePath}/.' '${prefixDir.absolutePath}/' 2>/dev/null || " +
+                        "cp -r '${sourceRoot.absolutePath}/.' '${prefixDir.absolutePath}/'"
+                ).redirectErrorStream(true).start()
+                val cpOut = cpProc.inputStream.bufferedReader(Charsets.UTF_8).readText().trim()
+                val cpCode = cpProc.waitFor()
+                if (cpCode != 0 && cpOut.isNotEmpty()) {
+                    appendToTab(targetTab, "[Repo] cp warning ($cpCode): $cpOut\n")
+                }
+
                 extractDir.deleteRecursively()
             } else if (archiveFile.name.endsWith(".tar.gz") || archiveFile.name.endsWith(".tgz")) {
-                ProcessBuilder(
-                    "/system/bin/tar", "-xzf", archiveFile.absolutePath, "-C", prefixDir.absolutePath
-                ).redirectErrorStream(true).start().waitFor()
+                val rawTarFile = File(workDir, "uncompressed_tgz.tar")
+                if (decompressTarStream(archiveFile, rawTarFile, targetTab)) {
+                    ProcessBuilder(
+                        "/system/bin/tar", "-xf", rawTarFile.absolutePath, "-C", prefixDir.absolutePath
+                    ).redirectErrorStream(true).start().waitFor()
+                    rawTarFile.delete()
+                }
             }
 
             ProcessBuilder(
