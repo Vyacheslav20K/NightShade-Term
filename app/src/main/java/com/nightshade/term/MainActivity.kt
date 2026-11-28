@@ -1546,4 +1546,88 @@ class MainActivity : AppCompatActivity() {
                 val cpOut = cpProc.inputStream.bufferedReader(Charsets.UTF_8).readText().trim()
                 val cpCode = cpProc.waitFor()
                 if (cpCode != 0 && cpOut.isNotEmpty()) {
-                    appendToTab(targetTab
+                    appendToTab(targetTab, "[Repo] cp warning ($cpCode): $cpOut\n")
+                }
+
+                extractDir.deleteRecursively()
+            } else if (archiveFile.name.endsWith(".tar.gz") || archiveFile.name.endsWith(".tgz")) {
+                val rawTarFile = File(workDir, "uncompressed_tgz.tar")
+                if (decompressTarStream(archiveFile, rawTarFile, targetTab)) {
+                    ProcessBuilder(
+                        "/system/bin/tar", "-xf", rawTarFile.absolutePath, "-C", prefixDir.absolutePath
+                    ).redirectErrorStream(true).start().waitFor()
+                    rawTarFile.delete()
+                }
+            }
+
+            ProcessBuilder(
+                "/system/bin/chmod", "-R", "755", File(prefixDir, "bin").absolutePath
+            ).start().waitFor()
+
+            appendToTab(targetTab, "[Installed] ${archiveFile.name} is ready in ${prefixDir.absolutePath}/bin!\n")
+        } catch (e: Exception) {
+            appendToTab(targetTab, "[Repo] Unpack error: ${e.message}\n")
+        }
+    }
+
+    private fun downloadText(urlStr: String): String {
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = true
+            connectTimeout = 15000
+            readTimeout = 20000
+            setRequestProperty("User-Agent", "NightShade-Term")
+        }
+        val code = conn.responseCode
+        if (code !in 200..299) {
+            conn.disconnect()
+            throw RuntimeException("HTTP $code")
+        }
+        return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }.also { conn.disconnect() }
+    }
+
+    private fun downloadToFile(urlStr: String, outFile: File) {
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = true
+            connectTimeout = 15000
+            readTimeout = 30000
+            setRequestProperty("User-Agent", "NightShade-Term")
+        }
+        val code = conn.responseCode
+        if (code !in 200..299) {
+            conn.disconnect()
+            throw RuntimeException("HTTP $code")
+        }
+        outFile.parentFile?.mkdirs()
+        conn.inputStream.use { input ->
+            FileOutputStream(outFile).use { output ->
+                input.copyTo(output)
+            }
+        }
+        conn.disconnect()
+    }
+
+    private fun appendLog(text: String) {
+        appendToTab(activeTabIndex, text)
+    }
+
+    private fun appendToTab(tabIdx: Int, text: String) {
+        if (tabIdx !in tabs.indices) return
+        tabs[tabIdx].log.append(text)
+        runOnUiThread {
+            if (tabIdx == activeTabIndex) {
+                outputView.append(text)
+                scrollView.post { scrollView.fullScroll(ScrollView.FOCUS_DOWN) }
+            }
+        }
+    }
+
+    private fun sendRaw(bytes: ByteArray) {
+        writeExecutor.execute {
+            try {
+                ptyOut?.write(bytes)
+                ptyOut?.flush()
+            } catch (_: Exception) {
+            }
+        }
+    }
+}
