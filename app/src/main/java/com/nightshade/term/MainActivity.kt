@@ -93,12 +93,15 @@ class MainActivity : AppCompatActivity() {
         homeDir = File(filesDir, "home").apply { mkdirs() }
         prefixDir = File(filesDir, "usr").apply { mkdirs() }
         File(prefixDir, "bin").mkdirs()
+        File(prefixDir, "lib").mkdirs()
+        File(prefixDir, "tmp").mkdirs()
 
         val welcomeBanner =
             "Welcome to ${getString(R.string.app_name)} by vyacheslav20k\n\n" +
                 "Working with packages & deps:\n" +
-                "  - Install pkg + deps : pkg-install <package>\n" +
-                "  - Install py lib     : py-install <package> [repo_url]\n" +
+                "  - Install pkg + deps : pkg install <pkg1> [pkg2...] / pkg-install <pkg>\n" +
+                "  - Install matching   : pkg-all <filter>\n" +
+                "  - Install py lib     : pip install <pkg> / py-install <pkg> [repo_url]\n" +
                 "  - Auto py deps       : py-deps <script.py>\n" +
                 "  - Repos              : repo-list, repo-add <url>, py-repo-add <url>\n\n" +
                 "Files, tabs & background:\n" +
@@ -206,7 +209,7 @@ class MainActivity : AppCompatActivity() {
             currentTab().log.clear()
             outputView.text = ""
         }
-        addQuickBtn("SETUP PY") { installPackageWithDeps("python") }
+        addQuickBtn("SETUP PY") { installPackageWithDeps(listOf("python")) }
         quickBar.addView(quickRow)
         root.addView(quickBar)
 
@@ -264,6 +267,8 @@ class MainActivity : AppCompatActivity() {
         val ptyIn = FileInputStream(pfd.fileDescriptor)
         ptyOut = FileOutputStream(pfd.fileDescriptor)
 
+        initShellEnvironment()
+
         thread(isDaemon = true) {
             val buffer = ByteArray(4096)
             while (true) {
@@ -278,6 +283,21 @@ class MainActivity : AppCompatActivity() {
                 appendToTab(activeTabIndex, chunk)
             }
         }
+    }
+
+    private fun initShellEnvironment() {
+        val envCmd =
+            "export HOME='${homeDir.absolutePath}' " +
+                "PREFIX='${prefixDir.absolutePath}' " +
+                "TMPDIR='${prefixDir.absolutePath}/tmp' " +
+                "PATH='${prefixDir.absolutePath}/bin:/system/bin:/system/xbin' " +
+                "LD_LIBRARY_PATH='${prefixDir.absolutePath}/lib' " +
+                "PYTHONUNBUFFERED=1; " +
+                "mkdir -p \"\$TMPDIR\"; " +
+                "cd \"\$HOME\"; " +
+                "alias ll='ls -la'; " +
+                "alias py='python3'\n"
+        sendRaw(envCmd.toByteArray(Charsets.UTF_8))
     }
 
     private fun requestNotificationPermissionIfNeeded() {
@@ -372,6 +392,45 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { createNewTab() }
         }
         tabContainer.addView(addBtn)
+    }
+
+    private fun handlePkgCommand(argLine: String) {
+        val parts = argLine.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (parts.isEmpty()) {
+            appendLog("[pkg] Usage: pkg install <pkg1> [pkg2...] | pkg-all <filter> | pkg clean\n")
+            return
+        }
+        when (parts.first()) {
+            "install" -> {
+                val targets = parts.drop(1)
+                if (targets.isEmpty()) {
+                    appendLog("[pkg] Specify package name: pkg install <package>\n")
+                    return
+                }
+                val sysPkgs = mutableListOf<String>()
+                for (pkg in targets) {
+                    if (pkg.contains(".") || pkg.lowercase() in setOf("discord.py", "requests", "flask", "aiogram", "aiohttp", "numpy", "pandas")) {
+                        appendLog("[pkg] '$pkg' looks like a Python package -> routing to pip/py-install...\n")
+                        installPythonPackageFromRepos(pkg, null)
+                    } else {
+                        sysPkgs.add(pkg)
+                    }
+                }
+                if (sysPkgs.isNotEmpty()) {
+                    installPackageWithDeps(sysPkgs)
+                }
+            }
+            "clean" -> {
+                val cacheDir = File(homeDir, "pkg_cache")
+                val deleted = cacheDir.listFiles()?.sumOf { it.length() } ?: 0L
+                cacheDir.deleteRecursively()
+                cacheDir.mkdirs()
+                appendLog("[PkgClean] Freed ${deleted / 1024} KB of cached packages.\n")
+            }
+            else -> {
+                appendLog("[pkg] Supported subcommands: install <pkg...>, clean\n")
+            }
+        }
     }
 
     private fun executeInput() {
@@ -521,6 +580,7 @@ class MainActivity : AppCompatActivity() {
                 if (profileName.isNotEmpty()) {
                     envProfiles[profileName] = mapOf(
                         "PATH" to "${prefixDir.absolutePath}/bin:/system/bin:/system/xbin",
+                        "LD_LIBRARY_PATH" to "${prefixDir.absolutePath}/lib",
                         "PYTHONUNBUFFERED" to "1",
                         "HOME" to homeDir.absolutePath
                     )
@@ -545,11 +605,18 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             trimmed == "pkg-clean" -> {
-                val cacheDir = File(homeDir, "pkg_cache")
-                val deleted = cacheDir.listFiles()?.sumOf { it.length() } ?: 0L
-                cacheDir.deleteRecursively()
-                cacheDir.mkdirs()
-                appendLog("[PkgClean] Freed ${deleted / 1024} KB of cached packages.\n")
+                handlePkgCommand("clean")
+                return
+            }
+            trimmed.startsWith("pkg-all ") -> {
+                val query = trimmed.removePrefix("pkg-all ").trim()
+                if (query.isNotEmpty()) {
+                    installAllMatchingPackages(query)
+                }
+                return
+            }
+            trimmed.startsWith("pkg ") -> {
+                handlePkgCommand(trimmed.removePrefix("pkg "))
                 return
             }
             trimmed == "repo-list" -> {
@@ -577,9 +644,16 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             trimmed.startsWith("pkg-install ") -> {
-                val pkgName = trimmed.removePrefix("pkg-install ").trim()
-                if (pkgName.isNotEmpty()) {
-                    installPackageWithDeps(pkgName)
+                val pkgs = trimmed.removePrefix("pkg-install ").trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                if (pkgs.isNotEmpty()) {
+                    handlePkgCommand("install " + pkgs.joinToString(" "))
+                }
+                return
+            }
+            trimmed.startsWith("pip install ") || trimmed.contains(" -m pip install ") -> {
+                val spec = trimmed.substringAfter("pip install ").trim()
+                if (spec.isNotEmpty()) {
+                    installPythonPackageFromRepos(spec, null)
                 }
                 return
             }
@@ -646,7 +720,7 @@ class MainActivity : AppCompatActivity() {
                         "  WakeLock & Session   : wakelock-on, wakelock-off (also in notification bar)\n" +
                         "  Tabs                 : tab-new, tab-rename <name>, tab-1..9\n" +
                         "  Files                : open <file>, append <file> <text>, venv-on\n" +
-                        "  Repos & Deps         : pkg-install <pkg>, py-install <pkg> [repo], py-deps <file.py>, pkg-clean\n" +
+                        "  Repos & Deps         : pkg install <pkg...>, pkg-all <filter>, pkg-install <pkg>, pip install <pkg>, py-install <pkg> [repo], py-deps <file.py>, pkg-clean\n" +
                         "  Aliases              : alias-add <name> <cmd>, alias-run <name>, alias-list\n" +
                         "  Snippets             : snip-save <name> <code>, snip-paste <name> <file>, snip-list\n" +
                         "  Env Profiles         : env-save <name>, env-load <name>, env-list\n" +
@@ -693,11 +767,13 @@ class MainActivity : AppCompatActivity() {
             "skimage" -> "scikit-image"
             "sklearn" -> "scikit-learn"
             "crypto", "cryptodome" -> "pycryptodome"
+            "discord" -> "discord.py"
             else -> modName
         }
     }
 
     private fun runPythonWithAutoInstall(scriptSpec: String, makeExecutable: Boolean) {
+        val originTab = activeTabIndex
         thread {
             val scriptFileName = scriptSpec.trim().split(Regex("\\s+")).firstOrNull().orEmpty()
             if (makeExecutable && scriptFileName.isNotEmpty()) {
@@ -715,8 +791,13 @@ class MainActivity : AppCompatActivity() {
             val maxRetries = 4
 
             for (attempt in 1..maxRetries) {
-                appendLog("[PyRunner] Running: $pyBin -u $scriptSpec (attempt $attempt/$maxRetries)\n")
-                val proc = ProcessBuilder("/system/bin/sh", "-c", "export PYTHONUNBUFFERED=1; $pyBin -u $scriptSpec")
+                appendToTab(originTab, "[PyRunner] Running: $pyBin -u $scriptSpec (attempt $attempt/$maxRetries)\n")
+                val proc = ProcessBuilder(
+                    "/system/bin/sh", "-c",
+                    "export PATH='${prefixDir.absolutePath}/bin:/system/bin:/system/xbin' " +
+                        "LD_LIBRARY_PATH='${prefixDir.absolutePath}/lib' " +
+                        "HOME='${homeDir.absolutePath}' PYTHONUNBUFFERED=1; $pyBin -u $scriptSpec"
+                )
                     .directory(homeDir)
                     .redirectErrorStream(true)
                     .start()
@@ -727,12 +808,12 @@ class MainActivity : AppCompatActivity() {
                     while (reader.readLine().also { line = it } != null) {
                         val cleanLine = line!!.replace(Regex("\u001B\\[[;\\d]*[A-Za-z]"), "")
                         outputBuf.append(cleanLine).append("\n")
-                        appendLog(cleanLine + "\n")
+                        appendToTab(originTab, cleanLine + "\n")
                     }
                 }
                 val exitCode = proc.waitFor()
                 if (exitCode == 0) {
-                    appendLog("[PyRunner] Finished successfully (exit code 0).\n")
+                    appendToTab(originTab, "[PyRunner] Finished successfully (exit code 0).\n")
                     return@thread
                 }
 
@@ -741,33 +822,36 @@ class MainActivity : AppCompatActivity() {
                 if (missingMod != null) {
                     val pipPkg = mapModuleToPipPackage(missingMod)
                     if (triedPackages.add(pipPkg)) {
-                        appendLog("[AutoDeps] Missing module '$missingMod' -> installing '$pipPkg' from repos...\n")
+                        appendToTab(originTab, "[AutoDeps] Missing module '$missingMod' -> installing '$pipPkg' from repos...\n")
                         val mirrors = pyRepoUrls
                         val primaryIndex = mirrors.first()
                         val extraIndexes = mirrors.drop(1).joinToString(" ") { "--extra-index-url \"$it\"" }
                         val pipProc = ProcessBuilder(
                             "/system/bin/sh", "-c",
-                            "$pyBin -m pip install --break-system-packages --index-url \"$primaryIndex\" $extraIndexes \"$pipPkg\""
+                            "export PATH='${prefixDir.absolutePath}/bin:/system/bin:/system/xbin' " +
+                                "LD_LIBRARY_PATH='${prefixDir.absolutePath}/lib' " +
+                                "HOME='${homeDir.absolutePath}'; " +
+                                "$pyBin -m pip install --break-system-packages --index-url \"$primaryIndex\" $extraIndexes \"$pipPkg\""
                         ).redirectErrorStream(true).start()
 
                         pipProc.inputStream.bufferedReader(Charsets.UTF_8).use { pReader ->
                             var pLine: String?
                             while (pReader.readLine().also { pLine = it } != null) {
-                                appendLog("[pip] $pLine\n")
+                                appendToTab(originTab, "[pip] $pLine\n")
                             }
                         }
                         val pipCode = pipProc.waitFor()
                         if (pipCode == 0) {
-                            appendLog("[AutoDeps] Installed '$pipPkg'! Retrying script...\n")
+                            appendToTab(originTab, "[AutoDeps] Installed '$pipPkg'! Retrying script...\n")
                             continue
                         } else {
-                            appendLog("[AutoDeps] Failed to install '$pipPkg' (pip code $pipCode).\n")
+                            appendToTab(originTab, "[AutoDeps] Failed to install '$pipPkg' (pip code $pipCode).\n")
                             return@thread
                         }
                     }
                 }
 
-                appendLog("[PyRunner] Script exited with code $exitCode.\n")
+                appendToTab(originTab, "[PyRunner] Script exited with code $exitCode.\n")
                 return@thread
             }
         }
@@ -810,7 +894,7 @@ class MainActivity : AppCompatActivity() {
         }
         val primaryIndex = mirrors.first()
         val extraIndexes = mirrors.drop(1).joinToString(" ") { "--extra-index-url \"$it\"" }
-        val cmd = "python3 -m pip install --break-system-packages --index-url \"$primaryIndex\" $extraIndexes \"$pkgSpec\""
+        val cmd = "python3 -m pip install --break-system-packages --index-url \"$primaryIndex\" $extraIndexes $pkgSpec"
         appendLog("[PyRepo] Installing '$pkgSpec' via mirrors...\n")
         sendRaw((cmd + "\n").toByteArray(Charsets.UTF_8))
     }
@@ -874,79 +958,109 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun installPackageWithDeps(rootPkgName: String) {
+    private fun installAllMatchingPackages(query: String) {
+        val originTab = activeTabIndex
         thread {
-            val cacheDir = File(homeDir, "pkg_cache").apply { mkdirs() }
-            val indexCache = mutableMapOf<String, Map<String, RepoPackageInfo>>()
+            val indexCache = loadAllRepoIndexes(originTab)
+            val matchedNames = mutableSetOf<String>()
+            indexCache.values.forEach { pkgMap ->
+                pkgMap.keys.filter { it.contains(query, ignoreCase = true) }.forEach { matchedNames.add(it) }
+            }
+            if (matchedNames.isEmpty()) {
+                appendToTab(originTab, "[PkgAll] No packages matching '$query' found in indexes.\n")
+                return@thread
+            }
+            appendToTab(originTab, "[PkgAll] Found ${matchedNames.size} packages matching '$query'. Downloading all + deps...\n")
+            downloadAndUnpackQueue(matchedNames.toList(), indexCache, originTab)
+        }
+    }
 
+    private fun loadAllRepoIndexes(originTab: Int): MutableMap<String, Map<String, RepoPackageInfo>> {
+        val indexCache = mutableMapOf<String, Map<String, RepoPackageInfo>>()
+        for (repo in repoUrls) {
+            val base = repo.trimEnd('/')
+            val packagesIndexUrl = "$base/dists/stable/main/binary-aarch64/Packages"
+            try {
+                val indexText = downloadText(packagesIndexUrl)
+                indexCache[base] = parsePackagesIndex(indexText)
+            } catch (e: Exception) {
+                appendToTab(originTab, "[Repo] Index error from $base: ${e.message}\n")
+            }
+        }
+        return indexCache
+    }
+
+    private fun installPackageWithDeps(rootPkgNames: List<String>) {
+        val originTab = activeTabIndex
+        thread {
+            val indexCache = loadAllRepoIndexes(originTab)
+            downloadAndUnpackQueue(rootPkgNames, indexCache, originTab)
+        }
+    }
+
+    private fun downloadAndUnpackQueue(
+        rootPkgNames: List<String>,
+        indexCache: Map<String, Map<String, RepoPackageInfo>>,
+        originTab: Int
+    ) {
+        val cacheDir = File(homeDir, "pkg_cache").apply { mkdirs() }
+        val visited = mutableSetOf<String>()
+        val queue = ArrayDeque<String>()
+        rootPkgNames.forEach { queue.addLast(it) }
+
+        while (queue.isNotEmpty()) {
+            val pkgName = queue.removeFirst()
+            if (!visited.add(pkgName)) continue
+
+            var installedThisPkg = false
             for (repo in repoUrls) {
                 val base = repo.trimEnd('/')
-                val packagesIndexUrl = "$base/dists/stable/main/binary-aarch64/Packages"
-                try {
-                    val indexText = downloadText(packagesIndexUrl)
-                    indexCache[base] = parsePackagesIndex(indexText)
-                } catch (_: Exception) {
-                }
-            }
+                val pkgMap = indexCache[base]
+                val info = pkgMap?.get(pkgName)
 
-            val visited = mutableSetOf<String>()
-            val queue = ArrayDeque<String>()
-            queue.add(rootPkgName)
-
-            while (queue.isNotEmpty()) {
-                val pkgName = queue.removeFirst()
-                if (!visited.add(pkgName)) continue
-
-                var installedThisPkg = false
-                for (repo in repoUrls) {
-                    val base = repo.trimEnd('/')
-                    val pkgMap = indexCache[base]
-                    val info = pkgMap?.get(pkgName)
-
-                    if (info != null) {
-                        val debUrl = "$base/${info.filename}"
-                        val outDeb = File(cacheDir, info.filename.substringAfterLast("/"))
-                        appendLog("[Deps] Downloading '$pkgName' ($debUrl)...\n")
+                if (info != null) {
+                    val debUrl = "$base/${info.filename}"
+                    val outDeb = File(cacheDir, info.filename.substringAfterLast("/"))
+                    appendToTab(originTab, "[Deps] Downloading '$pkgName' ($debUrl)...\n")
+                    try {
+                        downloadToFile(debUrl, outDeb)
+                        appendToTab(originTab, "[Download Complete] Saved ${outDeb.name} (${outDeb.length()} bytes)\n")
+                        unpackArchiveToPrefix(outDeb, cacheDir, originTab)
+                        info.depends.forEach { dep ->
+                            if (dep !in visited) queue.addLast(dep)
+                        }
+                        installedThisPkg = true
+                        break
+                    } catch (e: Exception) {
+                        appendToTab(originTab, "[Repo] Failed '$pkgName' from $base: ${e.message}\n")
+                    }
+                } else {
+                    val firstLetter = pkgName.first().lowercaseChar()
+                    val fallbackCandidates = listOf(
+                        "$base/pool/main/$firstLetter/$pkgName/${pkgName}_aarch64.deb",
+                        "$base/pool/main/$firstLetter/$pkgName/$pkgName.tar.gz"
+                    )
+                    for (cand in fallbackCandidates) {
                         try {
-                            downloadToFile(debUrl, outDeb)
-                            appendLog("[Download Complete] Saved ${outDeb.name} (${outDeb.length()} bytes)\n")
-                            unpackArchiveToPrefix(outDeb, cacheDir)
-                            info.depends.forEach { dep ->
-                                if (dep !in visited) queue.addLast(dep)
-                            }
+                            val outFile = File(cacheDir, cand.substringAfterLast("/"))
+                            downloadToFile(cand, outFile)
+                            appendToTab(originTab, "[Download Complete] Saved ${outFile.name} (${outFile.length()} bytes)\n")
+                            unpackArchiveToPrefix(outFile, cacheDir, originTab)
                             installedThisPkg = true
                             break
-                        } catch (e: Exception) {
-                            appendLog("[Repo] Failed '$pkgName' from $base: ${e.message}\n")
+                        } catch (_: Exception) {
                         }
-                    } else {
-                        val firstLetter = pkgName.first().lowercaseChar()
-                        val fallbackCandidates = listOf(
-                            "$base/pool/main/$firstLetter/$pkgName/${pkgName}_aarch64.deb",
-                            "$base/pool/main/$firstLetter/$pkgName/$pkgName.tar.gz"
-                        )
-                        for (cand in fallbackCandidates) {
-                            try {
-                                val outFile = File(cacheDir, cand.substringAfterLast("/"))
-                                downloadToFile(cand, outFile)
-                                appendLog("[Download Complete] Saved ${outFile.name} (${outFile.length()} bytes)\n")
-                                unpackArchiveToPrefix(outFile, cacheDir)
-                                installedThisPkg = true
-                                break
-                            } catch (_: Exception) {
-                            }
-                        }
-                        if (installedThisPkg) break
                     }
-                }
-
-                if (!installedThisPkg) {
-                    appendLog("[Deps] Skipped/not found: '$pkgName'\n")
+                    if (installedThisPkg) break
                 }
             }
 
-            appendLog("[Deps] Finished installing '$rootPkgName' and its resolved dependencies.\n")
+            if (!installedThisPkg) {
+                appendToTab(originTab, "[Deps] Skipped/not found: '$pkgName'\n")
+            }
         }
+
+        appendToTab(originTab, "[Deps] Finished queue (${visited.size} packages processed).\n")
     }
 
     private fun parsePackagesIndex(indexText: String): Map<String, RepoPackageInfo> {
@@ -962,8 +1076,8 @@ class MainActivity : AppCompatActivity() {
                 when {
                     line.startsWith("Package: ") -> name = line.removePrefix("Package: ").trim()
                     line.startsWith("Filename: ") -> filename = line.removePrefix("Filename: ").trim()
-                    line.startsWith("Depends: ") -> {
-                        val rawDeps = line.removePrefix("Depends: ").split(",")
+                    line.startsWith("Depends: ") || line.startsWith("Pre-Depends: ") -> {
+                        val rawDeps = line.substringAfter(": ").split(",")
                         for (part in rawDeps) {
                             val firstChoice = part.split("|").first().trim()
                             val cleanPkg = firstChoice.substringBefore("(").trim()
@@ -981,17 +1095,21 @@ class MainActivity : AppCompatActivity() {
         return result
     }
 
-    private fun unpackArchiveToPrefix(archiveFile: File, workDir: File) {
+    private fun unpackArchiveToPrefix(archiveFile: File, workDir: File, targetTab: Int) {
         try {
-            appendLog("[Repo] Unpacking ${archiveFile.name} into ${prefixDir.absolutePath}...\n")
+            appendToTab(targetTab, "[Repo] Unpacking ${archiveFile.name} into ${prefixDir.absolutePath}...\n")
             if (archiveFile.name.endsWith(".deb")) {
+                val extractDir = File(workDir, "extract_tmp").apply {
+                    deleteRecursively()
+                    mkdirs()
+                }
                 val arProc = ProcessBuilder(
                     "/system/bin/sh", "-c",
-                    "cd '${workDir.absolutePath}' && ar -x '${archiveFile.absolutePath}' 2>/dev/null || true"
+                    "cd '${extractDir.absolutePath}' && ar -x '${archiveFile.absolutePath}' 2>/dev/null || true"
                 ).redirectErrorStream(true).start()
                 arProc.waitFor()
 
-                val dataTar = workDir.listFiles()?.firstOrNull { it.name.startsWith("data.tar.") }
+                val dataTar = extractDir.listFiles()?.firstOrNull { it.name.startsWith("data.tar.") }
                 if (dataTar != null) {
                     val tarFlags = when {
                         dataTar.name.endsWith(".xz") -> "-xJf"
@@ -1006,6 +1124,7 @@ class MainActivity : AppCompatActivity() {
                     ).redirectErrorStream(true).start()
                     untar.waitFor()
                 }
+                extractDir.deleteRecursively()
             } else if (archiveFile.name.endsWith(".tar.gz") || archiveFile.name.endsWith(".tgz")) {
                 ProcessBuilder(
                     "/system/bin/tar", "-xzf", archiveFile.absolutePath, "-C", prefixDir.absolutePath
@@ -1016,9 +1135,9 @@ class MainActivity : AppCompatActivity() {
                 "/system/bin/chmod", "-R", "755", File(prefixDir, "bin").absolutePath
             ).start().waitFor()
 
-            appendLog("[Installed] ${archiveFile.name} is ready in ${prefixDir.absolutePath}/bin!\n")
+            appendToTab(targetTab, "[Installed] ${archiveFile.name} is ready in ${prefixDir.absolutePath}/bin!\n")
         } catch (e: Exception) {
-            appendLog("[Repo] Unpack error: ${e.message}\n")
+            appendToTab(targetTab, "[Repo] Unpack error: ${e.message}\n")
         }
     }
 
