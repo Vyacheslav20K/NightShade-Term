@@ -15,6 +15,7 @@ import androidx.appcompat.app.AppCompatActivity
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
 import java.net.URL
 import kotlin.concurrent.thread
 
@@ -34,6 +35,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var homeDir: File
     private lateinit var prefixDir: File
     private var ptyOut: FileOutputStream? = null
+
+    private val defaultBootstrapUrl =
+        "https://github.com/Vyacheslav20K/NightShade-Term/releases/download/v1.0/python-android-arm64.tar.gz"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -74,7 +78,9 @@ class MainActivity : AppCompatActivity() {
             textSize = 13f
             setPadding(20, 20, 20, 20)
             setTextIsSelectable(true)
-            text = "Welcome to ${getString(R.string.app_name)}!\nType 'lang-help' for runpy/runc/runcpp/runjava/runjs.\n\n"
+            text = "Welcome to ${getString(R.string.app_name)}!\n" +
+                "Type 'lang-help' for runpy/runc/runcpp/runjava/runjs.\n" +
+                "Type 'setup-py' or 'setup-py <url>' to install Python.\n\n"
         }
         scrollView.addView(outputView)
         root.addView(scrollView)
@@ -98,7 +104,7 @@ class MainActivity : AppCompatActivity() {
         addQuickBtn("CTRL+C") { sendRaw(byteArrayOf(3)) }
         addQuickBtn("TAB") { sendRaw(byteArrayOf(9)) }
         addQuickBtn("CLEAR") { outputView.text = "" }
-        addQuickBtn("SETUP PY") { installPythonBootstrap() }
+        addQuickBtn("SETUP PY") { installPythonBootstrap(defaultBootstrapUrl) }
         root.addView(quickBar)
 
         val inputRow = LinearLayout(this).apply {
@@ -180,20 +186,30 @@ class MainActivity : AppCompatActivity() {
         val trimmed = raw.trim()
 
         if (trimmed == "setup-py") {
-            installPythonBootstrap()
+            installPythonBootstrap(defaultBootstrapUrl)
+            return
+        }
+
+        if (trimmed.startsWith("setup-py ")) {
+            val customUrl = trimmed.removePrefix("setup-py ").trim()
+            if (customUrl.isNotEmpty()) {
+                installPythonBootstrap(customUrl)
+            } else {
+                appendLog("[NightShade Term] Usage: setup-py <direct_url_to_tar_gz>\n")
+            }
             return
         }
 
         if (trimmed == "lang-help") {
-            outputView.append(
+            appendLog(
                 "\n[Runner Commands]\n" +
+                "  setup-py [url]      - download & extract Python runtime\n" +
                 "  runpy <file.py>     - run Python script\n" +
                 "  runc <file.c>       - compile & run C\n" +
                 "  runcpp <file.cpp>   - compile & run C++\n" +
                 "  runjava <file.java> - compile & run Java\n" +
                 "  runjs <file.js>     - run JavaScript (Node)\n\n"
             )
-            scrollView.post { scrollView.fullScroll(ScrollView.FOCUS_DOWN) }
             return
         }
 
@@ -228,38 +244,54 @@ class MainActivity : AppCompatActivity() {
         sendRaw((mappedCommand + "\n").toByteArray(Charsets.UTF_8))
     }
 
-    private fun installPythonBootstrap() {
-        val bootstrapUrl = "https://github.com/Vyacheslav20K/NightShade-Term/releases/download/v1.0/python-android-arm64.tar.gz"
+    private fun installPythonBootstrap(bootstrapUrl: String) {
         val archiveFile = File(homeDir, "python_bootstrap.tar.gz")
 
-        outputView.append("\n[NightShade Term] Downloading Python runtime...\n")
+        appendLog("\n[NightShade Term] Downloading from:\n$bootstrapUrl\n")
         thread {
             try {
-                URL(bootstrapUrl).openStream().use { input ->
+                val conn = (URL(bootstrapUrl).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = true
+                    connectTimeout = 15000
+                    readTimeout = 30000
+                    setRequestProperty("User-Agent", "NightShade-Term")
+                }
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    throw RuntimeException("HTTP $code (${conn.responseMessage})")
+                }
+
+                conn.inputStream.use { input ->
                     FileOutputStream(archiveFile).use { output ->
                         input.copyTo(output)
                     }
                 }
-                runOnUiThread {
-                    outputView.append("[NightShade Term] Extracting runtime...\n")
-                }
+                conn.disconnect()
+
+                appendLog("[NightShade Term] Extracting runtime to ${prefixDir.absolutePath}...\n")
                 val proc = ProcessBuilder(
                     "/system/bin/tar", "-xzf", archiveFile.absolutePath, "-C", prefixDir.absolutePath
                 ).redirectErrorStream(true).start()
-                proc.waitFor()
+                val exitCode = proc.waitFor()
+                if (exitCode != 0) {
+                    throw RuntimeException("tar exited with code $exitCode")
+                }
 
-                ProcessBuilder("/system/bin/chmod", "-R", "755", File(prefixDir, "bin").absolutePath).start().waitFor()
+                ProcessBuilder("/system/bin/chmod", "-R", "755", File(prefixDir, "bin").absolutePath)
+                    .start().waitFor()
                 archiveFile.delete()
 
-                runOnUiThread {
-                    outputView.append("[NightShade Term] Ready! Run: python3 -m pip install aiogram discord.py\n")
-                    scrollView.post { scrollView.fullScroll(ScrollView.FOCUS_DOWN) }
-                }
+                appendLog("[NightShade Term] Ready! Try: python3 -m pip install aiogram discord.py\n")
             } catch (e: Exception) {
-                runOnUiThread {
-                    outputView.append("[NightShade Term] Error: ${e.message}\n")
-                }
+                appendLog("[NightShade Term] Error (${e.javaClass.simpleName}): ${e.message}\n")
             }
+        }
+    }
+
+    private fun appendLog(text: String) {
+        runOnUiThread {
+            outputView.append(text)
+            scrollView.post { scrollView.fullScroll(ScrollView.FOCUS_DOWN) }
         }
     }
 
