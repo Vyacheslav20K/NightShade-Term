@@ -8,6 +8,7 @@ import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -17,6 +18,9 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 class MainActivity : AppCompatActivity() {
@@ -29,18 +33,50 @@ class MainActivity : AppCompatActivity() {
 
     private external fun createSubprocess(cmd: String, homeDir: String, prefixDir: String): IntArray
 
+    private data class TaskTab(
+        var title: String,
+        val log: StringBuilder = StringBuilder(),
+        var currentDir: String = ""
+    )
+
+    private data class RepoPackageInfo(
+        val name: String,
+        val filename: String,
+        val depends: List<String>
+    )
+
     private lateinit var outputView: TextView
     private lateinit var scrollView: ScrollView
     private lateinit var inputField: EditText
+    private lateinit var tabContainer: LinearLayout
     private lateinit var homeDir: File
     private lateinit var prefixDir: File
     private var ptyOut: FileOutputStream? = null
 
-    // Внешние репозитории (базовые URL без завершающего слэша)
+    private val writeExecutor = Executors.newSingleThreadExecutor()
+    private val watchScheduler = Executors.newSingleThreadScheduledExecutor()
+    private var activeWatchTask: ScheduledFuture<*>? = null
+
+    private val tabs = mutableListOf<TaskTab>()
+    private var activeTabIndex = 0
+
+    private val customAliases = mutableMapOf<String, String>()
+    private val codeSnippets = mutableMapOf<String, String>(
+        "pybot" to "import asyncio\nfrom aiogram import Bot, Dispatcher\n\nasync def main():\n    bot = Bot(token=\"PUT_TOKEN_HERE\")\n    dp = Dispatcher()\n    await dp.start_polling(bot)\n\nif __name__ == \"__main__\":\n    asyncio.run(main())\n",
+        "pyhello" to "#!/usr/bin/env python3\nprint(\"Hello from NightShade Term by vyacheslav20k!\")\n"
+    )
+    private val envProfiles = mutableMapOf<String, Map<String, String>>()
+
     private val repoUrls = mutableListOf(
         "https://packages.termux.dev/apt/termux-main",
         "https://mirrors.tuna.tsinghua.edu.cn/termux/termux-packages-24",
         "https://mirror.iscas.ac.cn/termux/termux-packages-24"
+    )
+
+    private val pyRepoUrls = mutableListOf(
+        "https://pypi.org/simple",
+        "https://mirrors.aliyun.com/pypi/simple",
+        "https://pypi.tuna.tsinghua.edu.cn/simple"
     )
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -50,8 +86,31 @@ class MainActivity : AppCompatActivity() {
         prefixDir = File(filesDir, "usr").apply { mkdirs() }
         File(prefixDir, "bin").mkdirs()
 
+        val welcomeBanner =
+            "Welcome to ${getString(R.string.app_name)} by vyacheslav20k\n\n" +
+                "Working with packages & deps:\n" +
+                "  - Install pkg + deps : pkg-install <package>\n" +
+                "  - Install py lib     : py-install <package> [repo_url]\n" +
+                "  - Auto py deps       : py-deps <script.py>\n" +
+                "  - Repos              : repo-list, repo-add <url>, py-repo-add <url>\n\n" +
+                "Files, tabs & scripts:\n" +
+                "  - Open / edit file   : open <file>, append <file> <line>\n" +
+                "  - Run Python (auto-fix missing libs): python main.py / runpy main.py / actpy main.py\n" +
+                "  - Task tabs          : tab-new, tab-rename <name>, tab-1..9\n" +
+                "  - Full help          : lang-help\n\n" +
+                "~ $ "
+
+        tabs.add(
+            TaskTab(
+                title = "Task 1",
+                log = StringBuilder(welcomeBanner),
+                currentDir = homeDir.absolutePath
+            )
+        )
+
         val bgBlack = Color.parseColor("#0D0A14")
         val barPurple = Color.parseColor("#1B122B")
+        val tabInactive = Color.parseColor("#150E22")
         val accentPurple = Color.parseColor("#BB86FC")
         val textLight = Color.parseColor("#EDE7F6")
 
@@ -61,14 +120,25 @@ class MainActivity : AppCompatActivity() {
         }
 
         val header = TextView(this).apply {
-            text = "  ${getString(R.string.app_name)}  |  ~/"
+            text = "  ${getString(R.string.app_name)} by vyacheslav20k  |  ~/"
             setTextColor(accentPurple)
             setBackgroundColor(barPurple)
             typeface = Typeface.MONOSPACE
-            textSize = 14f
-            setPadding(16, 20, 16, 20)
+            textSize = 13f
+            setPadding(16, 16, 16, 12)
         }
         root.addView(header)
+
+        val tabScroll = HorizontalScrollView(this).apply {
+            setBackgroundColor(tabInactive)
+        }
+        tabContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(8, 4, 8, 4)
+        }
+        tabScroll.addView(tabContainer)
+        root.addView(tabScroll)
+        rebuildTabsBar(accentPurple, barPurple, tabInactive)
 
         scrollView = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -80,18 +150,19 @@ class MainActivity : AppCompatActivity() {
             setTextColor(textLight)
             typeface = Typeface.MONOSPACE
             textSize = 13f
-            setPadding(20, 20, 20, 20)
+            setPadding(20, 18, 20, 18)
             setTextIsSelectable(true)
-            text = "Welcome to ${getString(R.string.app_name)}!\n" +
-                "Repo commands: repo-list, repo-add <url>, pkg-install <pkg>\n" +
-                "Run commands: runpy, runc, runcpp, runjava, runjs, lang-help\n\n"
+            text = currentTab().log.toString()
         }
         scrollView.addView(outputView)
         root.addView(scrollView)
 
-        val quickBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        // Панель быстрых клавиш как в Termux
+        val quickBar = HorizontalScrollView(this).apply {
             setBackgroundColor(barPurple)
+        }
+        val quickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
         }
 
         fun addQuickBtn(label: String, onClick: () -> Unit) {
@@ -100,15 +171,33 @@ class MainActivity : AppCompatActivity() {
                 setTextColor(accentPurple)
                 setBackgroundColor(Color.TRANSPARENT)
                 typeface = Typeface.MONOSPACE
+                textSize = 12f
                 setOnClickListener { onClick() }
             }
-            quickBar.addView(btn)
+            quickRow.addView(btn)
         }
 
-        addQuickBtn("CTRL+C") { sendRaw(byteArrayOf(3)) }
+        addQuickBtn("ESC") { sendRaw(byteArrayOf(27)) }
+        addQuickBtn("/") { insertAtCursor("/") }
+        addQuickBtn("-") { insertAtCursor("-") }
+        addQuickBtn("HOME") { sendRaw("\u001B[H".toByteArray(Charsets.UTF_8)) }
+        addQuickBtn("↑") { sendRaw("\u001B[A".toByteArray(Charsets.UTF_8)) }
+        addQuickBtn("↓") { sendRaw("\u001B[B".toByteArray(Charsets.UTF_8)) }
+        addQuickBtn("←") { sendRaw("\u001B[D".toByteArray(Charsets.UTF_8)) }
+        addQuickBtn("→") { sendRaw("\u001B[C".toByteArray(Charsets.UTF_8)) }
+        addQuickBtn("CTRL+C") {
+            stopWatchTask()
+            sendRaw(byteArrayOf(3))
+        }
         addQuickBtn("TAB") { sendRaw(byteArrayOf(9)) }
-        addQuickBtn("CLEAR") { outputView.text = "" }
-        addQuickBtn("SETUP PY") { installPackageFromRepos("python") }
+        addQuickBtn("+TAB") { createNewTab() }
+        addQuickBtn("SYSINFO") { printSysInfo() }
+        addQuickBtn("CLEAR") {
+            currentTab().log.clear()
+            outputView.text = ""
+        }
+        addQuickBtn("SETUP PY") { installPackageWithDeps("python") }
+        quickBar.addView(quickRow)
         root.addView(quickBar)
 
         val inputRow = LinearLayout(this).apply {
@@ -176,64 +265,348 @@ class MainActivity : AppCompatActivity() {
                 if (read <= 0) break
                 val chunk = String(buffer, 0, read, Charsets.UTF_8)
                     .replace(Regex("\u001B\\[[;\\d]*[A-Za-z]"), "")
-                runOnUiThread {
-                    outputView.append(chunk)
-                    scrollView.post { scrollView.fullScroll(ScrollView.FOCUS_DOWN) }
-                }
+                appendToTab(activeTabIndex, chunk)
             }
         }
+    }
+
+    override fun onDestroy() {
+        stopWatchTask()
+        watchScheduler.shutdownNow()
+        writeExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun insertAtCursor(textToInsert: String) {
+        val start = inputField.selectionStart.coerceAtLeast(0)
+        val end = inputField.selectionEnd.coerceAtLeast(start)
+        inputField.text?.replace(start, end, textToInsert)
+    }
+
+    private fun currentTab(): TaskTab = tabs[activeTabIndex]
+
+    private fun createNewTab() {
+        val nextNum = tabs.size + 1
+        tabs.add(
+            TaskTab(
+                title = "Task $nextNum",
+                log = StringBuilder("--- Task $nextNum started by vyacheslav20k ---\n"),
+                currentDir = homeDir.absolutePath
+            )
+        )
+        switchToTab(tabs.size - 1)
+    }
+
+    private fun switchToTab(index: Int) {
+        if (index !in tabs.indices) return
+        activeTabIndex = index
+        val accentPurple = Color.parseColor("#BB86FC")
+        val barPurple = Color.parseColor("#1B122B")
+        val tabInactive = Color.parseColor("#150E22")
+        rebuildTabsBar(accentPurple, barPurple, tabInactive)
+        outputView.text = tabs[activeTabIndex].log.toString()
+        scrollView.post { scrollView.fullScroll(ScrollView.FOCUS_DOWN) }
+    }
+
+    private fun rebuildTabsBar(accentPurple: Int, barPurple: Int, tabInactive: Int) {
+        tabContainer.removeAllViews()
+        tabs.forEachIndexed { idx, tab ->
+            val btn = Button(this).apply {
+                text = if (idx == activeTabIndex) "[${tab.title}]" else tab.title
+                setTextColor(if (idx == activeTabIndex) Color.WHITE else accentPurple)
+                setBackgroundColor(if (idx == activeTabIndex) barPurple else tabInactive)
+                typeface = Typeface.MONOSPACE
+                textSize = 12f
+                setOnClickListener { switchToTab(idx) }
+            }
+            tabContainer.addView(btn)
+        }
+        val addBtn = Button(this).apply {
+            text = "+"
+            setTextColor(accentPurple)
+            setBackgroundColor(tabInactive)
+            typeface = Typeface.MONOSPACE
+            textSize = 13f
+            setOnClickListener { createNewTab() }
+        }
+        tabContainer.addView(addBtn)
     }
 
     private fun executeInput() {
         val raw = inputField.text.toString()
         inputField.text.clear()
         val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return
 
-        if (trimmed == "repo-list") {
-            val sb = StringBuilder("\n[Repositories]\n")
-            repoUrls.forEachIndexed { i, url -> sb.append("  ${i + 1}. $url\n") }
-            sb.append("\n")
-            appendLog(sb.toString())
-            return
-        }
+        appendLog("$ $trimmed\n")
 
-        if (trimmed.startsWith("repo-add ")) {
-            val newRepo = trimmed.removePrefix("repo-add ").trim().trimEnd('/')
-            if (newRepo.isNotEmpty()) {
-                repoUrls.add(0, newRepo)
-                appendLog("\n[Repo] Added: $newRepo\n")
+        when {
+            trimmed == "tab-new" -> {
+                createNewTab()
+                return
             }
-            return
-        }
-
-        if (trimmed.startsWith("pkg-install ")) {
-            val pkgName = trimmed.removePrefix("pkg-install ").trim()
-            if (pkgName.isNotEmpty()) {
-                installPackageFromRepos(pkgName)
+            trimmed.startsWith("tab-rename ") -> {
+                val newTitle = trimmed.removePrefix("tab-rename ").trim()
+                if (newTitle.isNotEmpty()) {
+                    currentTab().title = newTitle
+                    rebuildTabsBar(
+                        Color.parseColor("#BB86FC"),
+                        Color.parseColor("#1B122B"),
+                        Color.parseColor("#150E22")
+                    )
+                    appendLog("[Tabs] Renamed active tab to '$newTitle'\n")
+                }
+                return
             }
-            return
-        }
-
-        if (trimmed == "lang-help") {
-            appendLog(
-                "\n[Commands]\n" +
-                "  repo-list            - list external repositories\n" +
-                "  repo-add <url>       - add external repository\n" +
-                "  pkg-install <name>   - download & unpack package from repos\n" +
-                "  runpy <file.py>      - run Python script\n" +
-                "  runc <file.c>        - compile & run C\n" +
-                "  runcpp <file.cpp>    - compile & run C++\n" +
-                "  runjava <file.java>  - compile & run Java\n" +
-                "  runjs <file.js>      - run JavaScript (Node)\n\n"
-            )
-            return
+            trimmed.startsWith("tab-") -> {
+                val num = trimmed.removePrefix("tab-").trim().toIntOrNull()
+                if (num != null && num - 1 in tabs.indices) {
+                    switchToTab(num - 1)
+                } else {
+                    appendLog("[Tabs] Use tab-1..${tabs.size}, tab-new or tab-rename <name>\n")
+                }
+                return
+            }
+            trimmed == "sysinfo" -> {
+                printSysInfo()
+                return
+            }
+            trimmed == "watch-stop" -> {
+                stopWatchTask()
+                appendLog("[Watch] Stopped periodic task.\n")
+                return
+            }
+            trimmed.startsWith("watch-cmd ") -> {
+                val rest = trimmed.removePrefix("watch-cmd ").trim()
+                val parts = rest.split(Regex("\\s+"), limit = 2)
+                val sec = parts.firstOrNull()?.toLongOrNull()
+                val cmd = parts.getOrNull(1)?.trim()
+                if (sec != null && sec > 0 && !cmd.isNullOrEmpty()) {
+                    startWatchTask(sec, cmd)
+                } else {
+                    appendLog("[Watch] Usage: watch-cmd <seconds> <command>\n")
+                }
+                return
+            }
+            trimmed.startsWith("grep-log ") -> {
+                val query = trimmed.removePrefix("grep-log ").trim()
+                val matches = currentTab().log.toString().lines().filter { it.contains(query, ignoreCase = true) }
+                appendLog("\n[Grep '$query'] (${matches.size} lines)\n${matches.joinToString("\n")}\n\n")
+                return
+            }
+            trimmed.startsWith("log-save ") -> {
+                val fileName = trimmed.removePrefix("log-save ").trim()
+                if (fileName.isNotEmpty()) {
+                    val out = resolveFile(fileName)
+                    out.writeText(currentTab().log.toString(), Charsets.UTF_8)
+                    appendLog("[LogSave] Saved log to ${out.absolutePath}\n")
+                }
+                return
+            }
+            trimmed.startsWith("alias-add ") -> {
+                val rest = trimmed.removePrefix("alias-add ").trim()
+                val idx = rest.indexOf(' ')
+                if (idx > 0) {
+                    val name = rest.substring(0, idx).trim()
+                    val cmd = rest.substring(idx + 1).trim()
+                    customAliases[name] = cmd
+                    appendLog("[Alias] Saved '$name' -> $cmd\n")
+                } else {
+                    appendLog("[Alias] Usage: alias-add <name> <command>\n")
+                }
+                return
+            }
+            trimmed.startsWith("alias-run ") -> {
+                val name = trimmed.removePrefix("alias-run ").trim()
+                val cmd = customAliases[name]
+                if (cmd != null) {
+                    appendLog("[Alias] Running '$name': $cmd\n")
+                    sendRaw((cmd + "\n").toByteArray(Charsets.UTF_8))
+                } else {
+                    appendLog("[Alias] Not found: '$name'\n")
+                }
+                return
+            }
+            trimmed == "alias-list" -> {
+                val sb = StringBuilder("[Aliases]\n")
+                if (customAliases.isEmpty()) sb.append("  (none)\n")
+                else customAliases.forEach { (k, v) -> sb.append("  $k => $v\n") }
+                appendLog(sb.toString())
+                return
+            }
+            trimmed.startsWith("snip-save ") -> {
+                val rest = trimmed.removePrefix("snip-save ").trim()
+                val idx = rest.indexOf(' ')
+                if (idx > 0) {
+                    val name = rest.substring(0, idx).trim()
+                    val code = rest.substring(idx + 1).replace("\\n", "\n")
+                    codeSnippets[name] = code
+                    appendLog("[Snippet] Saved snippet '$name'\n")
+                } else {
+                    appendLog("[Snippet] Usage: snip-save <name> <code>\n")
+                }
+                return
+            }
+            trimmed.startsWith("snip-paste ") -> {
+                val parts = trimmed.removePrefix("snip-paste ").trim().split(Regex("\\s+"), limit = 2)
+                val snipName = parts.firstOrNull().orEmpty()
+                val targetFile = parts.getOrNull(1).orEmpty()
+                val code = codeSnippets[snipName]
+                if (code != null && targetFile.isNotEmpty()) {
+                    val f = resolveFile(targetFile)
+                    f.parentFile?.mkdirs()
+                    f.appendText(code, Charsets.UTF_8)
+                    appendLog("[Snippet] Pasted '$snipName' into ${f.absolutePath}\n")
+                } else {
+                    appendLog("[Snippet] Usage: snip-paste <snippet_name> <target_file>\n")
+                }
+                return
+            }
+            trimmed == "snip-list" -> {
+                appendLog("[Snippets] Available: ${codeSnippets.keys.joinToString(", ")}\n")
+                return
+            }
+            trimmed.startsWith("env-save ") -> {
+                val profileName = trimmed.removePrefix("env-save ").trim()
+                if (profileName.isNotEmpty()) {
+                    envProfiles[profileName] = mapOf(
+                        "PATH" to "${prefixDir.absolutePath}/bin:/system/bin:/system/xbin",
+                        "PYTHONUNBUFFERED" to "1",
+                        "HOME" to homeDir.absolutePath
+                    )
+                    appendLog("[EnvProfile] Saved profile '$profileName'\n")
+                }
+                return
+            }
+            trimmed.startsWith("env-load ") -> {
+                val profileName = trimmed.removePrefix("env-load ").trim()
+                val prof = envProfiles[profileName]
+                if (prof != null) {
+                    val exports = prof.entries.joinToString(" && ") { "export ${it.key}=\"${it.value}\"" }
+                    sendRaw((exports + "\n").toByteArray(Charsets.UTF_8))
+                    appendLog("[EnvProfile] Activated '$profileName'\n")
+                } else {
+                    appendLog("[EnvProfile] Profile not found: '$profileName'\n")
+                }
+                return
+            }
+            trimmed == "env-list" -> {
+                appendLog("[EnvProfiles] Saved: ${if (envProfiles.isEmpty()) "(none)" else envProfiles.keys.joinToString(", ")}\n")
+                return
+            }
+            trimmed == "pkg-clean" -> {
+                val cacheDir = File(homeDir, "pkg_cache")
+                val deleted = cacheDir.listFiles()?.sumOf { it.length() } ?: 0L
+                cacheDir.deleteRecursively()
+                cacheDir.mkdirs()
+                appendLog("[PkgClean] Freed ${deleted / 1024} KB of cached packages.\n")
+                return
+            }
+            trimmed == "repo-list" -> {
+                val sb = StringBuilder("[System Repositories]\n")
+                repoUrls.forEachIndexed { i, url -> sb.append("  ${i + 1}. $url\n") }
+                sb.append("[Python Repositories]\n")
+                pyRepoUrls.forEachIndexed { i, url -> sb.append("  ${i + 1}. $url\n") }
+                appendLog(sb.toString())
+                return
+            }
+            trimmed.startsWith("repo-add ") -> {
+                val newRepo = trimmed.removePrefix("repo-add ").trim().trimEnd('/')
+                if (newRepo.isNotEmpty()) {
+                    repoUrls.add(0, newRepo)
+                    appendLog("[Repo] Added system repo: $newRepo\n")
+                }
+                return
+            }
+            trimmed.startsWith("py-repo-add ") -> {
+                val newRepo = trimmed.removePrefix("py-repo-add ").trim().trimEnd('/')
+                if (newRepo.isNotEmpty()) {
+                    pyRepoUrls.add(0, newRepo)
+                    appendLog("[PyRepo] Added Python repo: $newRepo\n")
+                }
+                return
+            }
+            trimmed.startsWith("pkg-install ") -> {
+                val pkgName = trimmed.removePrefix("pkg-install ").trim()
+                if (pkgName.isNotEmpty()) {
+                    installPackageWithDeps(pkgName)
+                }
+                return
+            }
+            trimmed.startsWith("py-install ") -> {
+                val args = trimmed.removePrefix("py-install ").trim().split(Regex("\\s+"))
+                val pkgSpec = args.firstOrNull().orEmpty()
+                val customRepo = args.getOrNull(1)
+                if (pkgSpec.isNotEmpty()) {
+                    installPythonPackageFromRepos(pkgSpec, customRepo)
+                }
+                return
+            }
+            trimmed.startsWith("py-deps ") -> {
+                val fileArg = trimmed.removePrefix("py-deps ").trim()
+                installPythonDepsFromFile(fileArg)
+                return
+            }
+            trimmed.startsWith("open ") -> {
+                val pathArg = trimmed.removePrefix("open ").trim()
+                openFileInTerminal(pathArg)
+                return
+            }
+            trimmed.startsWith("append ") -> {
+                val rest = trimmed.removePrefix("append ").trim()
+                val spaceIdx = rest.indexOf(' ')
+                if (spaceIdx > 0) {
+                    val fileName = rest.substring(0, spaceIdx).trim()
+                    val content = rest.substring(spaceIdx + 1)
+                    appendToFile(fileName, content)
+                } else {
+                    appendLog("[File] Usage: append <file> <line_text>\n")
+                }
+                return
+            }
+            trimmed.startsWith("actpy ") -> {
+                val target = trimmed.removePrefix("actpy ").trim()
+                runPythonWithAutoInstall(target, makeExecutable = true)
+                return
+            }
+            trimmed.startsWith("runpy ") -> {
+                val target = trimmed.removePrefix("runpy ").trim()
+                runPythonWithAutoInstall(target, makeExecutable = false)
+                return
+            }
+            trimmed.startsWith("python main.py") || trimmed.startsWith("python3 main.py") -> {
+                val extraArgs = trimmed.replaceFirst(Regex("^(python3?|python3\\.\\d+)\\s+main\\.py"), "").trim()
+                val target = if (extraArgs.isEmpty()) "main.py" else "main.py $extraArgs"
+                runPythonWithAutoInstall(target, makeExecutable = false)
+                return
+            }
+            trimmed == "venv-on" -> {
+                val venvActivate = if (File(homeDir, "venv/bin/activate").exists()) {
+                    ". \"${homeDir.absolutePath}/venv/bin/activate\" && export PYTHONUNBUFFERED=1"
+                } else {
+                    "python3 -m venv \"${homeDir.absolutePath}/venv\" && . \"${homeDir.absolutePath}/venv/bin/activate\" && export PYTHONUNBUFFERED=1"
+                }
+                sendRaw((venvActivate + "\n").toByteArray(Charsets.UTF_8))
+                return
+            }
+            trimmed == "lang-help" -> {
+                appendLog(
+                    "\n[NightShade Term by vyacheslav20k — Full Help]\n" +
+                        "  Python auto-deps run : python main.py / runpy <file.py> / actpy <file.py>\n" +
+                        "  Tabs                 : tab-new, tab-rename <name>, tab-1..9\n" +
+                        "  Files                : open <file>, append <file> <text>, venv-on\n" +
+                        "  Repos & Deps         : pkg-install <pkg>, py-install <pkg> [repo], py-deps <file.py>, pkg-clean\n" +
+                        "  Aliases              : alias-add <name> <cmd>, alias-run <name>, alias-list\n" +
+                        "  Snippets             : snip-save <name> <code>, snip-paste <name> <file>, snip-list\n" +
+                        "  Env Profiles         : env-save <name>, env-load <name>, env-list\n" +
+                        "  Tools                : grep-log <word>, log-save <file>, watch-cmd <sec> <cmd>, watch-stop, sysinfo\n" +
+                        "  Runners              : runc / runcpp / runjava / runjs\n\n"
+                )
+                return
+            }
         }
 
         val mappedCommand = when {
-            trimmed.startsWith("runpy ") -> {
-                val target = trimmed.removePrefix("runpy ").trim()
-                "python3 \"$target\""
-            }
             trimmed.startsWith("runc ") -> {
                 val target = trimmed.removePrefix("runc ").trim()
                 val cc = "\$(command -v clang || command -v gcc)"
@@ -260,68 +633,306 @@ class MainActivity : AppCompatActivity() {
         sendRaw((mappedCommand + "\n").toByteArray(Charsets.UTF_8))
     }
 
-    private fun installPackageFromRepos(pkgName: String) {
+    private fun mapModuleToPipPackage(modName: String): String {
+        return when (modName.lowercase()) {
+            "bs4" -> "beautifulsoup4"
+            "pil" -> "pillow"
+            "cv2" -> "opencv-python"
+            "yaml" -> "pyyaml"
+            "skimage" -> "scikit-image"
+            "sklearn" -> "scikit-learn"
+            "crypto", "cryptodome" -> "pycryptodome"
+            else -> modName
+        }
+    }
+
+    private fun runPythonWithAutoInstall(scriptSpec: String, makeExecutable: Boolean) {
         thread {
-            val firstLetter = pkgName.first().lowercaseChar()
-            val cacheDir = File(homeDir, "pkg_cache").apply { mkdirs() }
+            val scriptFileName = scriptSpec.trim().split(Regex("\\s+")).firstOrNull().orEmpty()
+            if (makeExecutable && scriptFileName.isNotEmpty()) {
+                ProcessBuilder("/system/bin/chmod", "+x", resolveFile(scriptFileName).absolutePath)
+                    .start().waitFor()
+            }
 
-            for (repo in repoUrls) {
-                val base = repo.trimEnd('/')
-                val packagesIndexUrl = "$base/dists/stable/main/binary-aarch64/Packages"
-                appendLog("\n[Repo] Checking $base for '$pkgName'...\n")
+            val pyBin = if (File("${prefixDir.absolutePath}/bin/python3").exists()) {
+                "${prefixDir.absolutePath}/bin/python3"
+            } else {
+                "python3"
+            }
 
-                var debFile: File? = null
-                try {
-                    val indexText = downloadText(packagesIndexUrl)
-                    val filenameLine = indexText.lineSequence()
-                        .dropWhile { it != "Package: $pkgName" }
-                        .takeWhile { it.isNotEmpty() }
-                        .firstOrNull { it.startsWith("Filename: ") }
+            val triedPackages = mutableSetOf<String>()
+            val maxRetries = 4
 
-                    if (filenameLine != null) {
-                        val relPath = filenameLine.removePrefix("Filename: ").trim()
-                        val debUrl = "$base/$relPath"
-                        val outDeb = File(cacheDir, relPath.substringAfterLast("/"))
-                        appendLog("[Repo] Downloading $debUrl...\n")
-                        downloadToFile(debUrl, outDeb)
-                        debFile = outDeb
+            for (attempt in 1..maxRetries) {
+                appendLog("[PyRunner] Running: $pyBin -u $scriptSpec (attempt $attempt/$maxRetries)\n")
+                val proc = ProcessBuilder("/system/bin/sh", "-c", "export PYTHONUNBUFFERED=1; $pyBin -u $scriptSpec")
+                    .directory(homeDir)
+                    .redirectErrorStream(true)
+                    .start()
+
+                val outputBuf = StringBuilder()
+                proc.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                    var line: String?
+                    while (reader.readLine().also { line = it } != null) {
+                        val cleanLine = line!!.replace(Regex("\u001B\\[[;\\d]*[A-Za-z]"), "")
+                        outputBuf.append(cleanLine).append("\n")
+                        appendLog(cleanLine + "\n")
                     }
-                } catch (e: Exception) {
-                    appendLog("[Repo] Index/download skip (${e.javaClass.simpleName}): ${e.message}\n")
+                }
+                val exitCode = proc.waitFor()
+                if (exitCode == 0) {
+                    appendLog("[PyRunner] Finished successfully (exit code 0).\n")
+                    return@thread
                 }
 
-                // Резервный прямой путь в пуле репозитория, если Packages не распарсился
-                if (debFile == null) {
-                    val fallbackCandidates = listOf(
-                        "$base/pool/main/$firstLetter/$pkgName/${pkgName}_aarch64.deb",
-                        "$base/pool/main/$firstLetter/$pkgName/$pkgName.tar.gz"
-                    )
-                    for (cand in fallbackCandidates) {
-                        try {
-                            val outFile = File(cacheDir, cand.substringAfterLast("/"))
-                            downloadToFile(cand, outFile)
-                            debFile = outFile
-                            break
-                        } catch (_: Exception) {
+                val missingModMatch = Regex("No module named '([^']+)'").find(outputBuf.toString())
+                val missingMod = missingModMatch?.groupValues?.get(1)
+                if (missingMod != null) {
+                    val pipPkg = mapModuleToPipPackage(missingMod)
+                    if (triedPackages.add(pipPkg)) {
+                        appendLog("[AutoDeps] Missing module '$missingMod' -> installing '$pipPkg' from repos...\n")
+                        val mirrors = pyRepoUrls
+                        val primaryIndex = mirrors.first()
+                        val extraIndexes = mirrors.drop(1).joinToString(" ") { "--extra-index-url \"$it\"" }
+                        val pipProc = ProcessBuilder(
+                            "/system/bin/sh", "-c",
+                            "$pyBin -m pip install --break-system-packages --index-url \"$primaryIndex\" $extraIndexes \"$pipPkg\""
+                        ).redirectErrorStream(true).start()
+
+                        pipProc.inputStream.bufferedReader(Charsets.UTF_8).use { pReader ->
+                            var pLine: String?
+                            while (pReader.readLine().also { pLine = it } != null) {
+                                appendLog("[pip] $pLine\n")
+                            }
+                        }
+                        val pipCode = pipProc.waitFor()
+                        if (pipCode == 0) {
+                            appendLog("[AutoDeps] Installed '$pipPkg'! Retrying script...\n")
+                            continue
+                        } else {
+                            appendLog("[AutoDeps] Failed to install '$pipPkg' (pip code $pipCode).\n")
+                            return@thread
                         }
                     }
                 }
 
-                if (debFile != null && debFile.exists() && debFile.length() > 0) {
-                    unpackArchiveToPrefix(debFile, cacheDir)
-                    return@thread
+                appendLog("[PyRunner] Script exited with code $exitCode.\n")
+                return@thread
+            }
+        }
+    }
+
+    private fun printSysInfo() {
+        val rt = Runtime.getRuntime()
+        val usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024)
+        val maxMb = rt.maxMemory() / (1024 * 1024)
+        val freeSpaceMb = homeDir.freeSpace / (1024 * 1024)
+        appendLog(
+            "\n[SysInfo — NightShade Term by vyacheslav20k]\n" +
+                "  Home:   ${homeDir.absolutePath}\n" +
+                "  Prefix: ${prefixDir.absolutePath}\n" +
+                "  Tabs:   ${tabs.size} (active: ${currentTab().title})\n" +
+                "  Heap:   ${usedMb}MB / ${maxMb}MB\n" +
+                "  Storage free: ${freeSpaceMb}MB\n\n"
+        )
+    }
+
+    private fun startWatchTask(seconds: Long, command: String) {
+        stopWatchTask()
+        appendLog("[Watch] Every ${seconds}s running: $command (use 'watch-stop' or CTRL+C to stop)\n")
+        activeWatchTask = watchScheduler.scheduleAtFixedRate({
+            sendRaw((command + "\n").toByteArray(Charsets.UTF_8))
+        }, 0, seconds, TimeUnit.SECONDS)
+    }
+
+    private fun stopWatchTask() {
+        activeWatchTask?.cancel(false)
+        activeWatchTask = null
+    }
+
+    private fun installPythonPackageFromRepos(pkgSpec: String, customRepo: String?) {
+        val mirrors = if (!customRepo.isNullOrBlank()) {
+            listOf(customRepo.trim().trimEnd('/')) + pyRepoUrls
+        } else {
+            pyRepoUrls
+        }
+        val primaryIndex = mirrors.first()
+        val extraIndexes = mirrors.drop(1).joinToString(" ") { "--extra-index-url \"$it\"" }
+        val cmd = "python3 -m pip install --break-system-packages --index-url \"$primaryIndex\" $extraIndexes \"$pkgSpec\""
+        appendLog("[PyRepo] Installing '$pkgSpec' via mirrors...\n")
+        sendRaw((cmd + "\n").toByteArray(Charsets.UTF_8))
+    }
+
+    private fun installPythonDepsFromFile(fileArg: String) {
+        val target = resolveFile(fileArg)
+        if (!target.exists() || target.isDirectory) {
+            appendLog("[PyDeps] File not found: ${target.absolutePath}\n")
+            return
+        }
+        val stdLib = setOf(
+            "os", "sys", "re", "json", "math", "time", "datetime", "asyncio", "pathlib",
+            "random", "logging", "typing", "collections", "itertools", "functools", "subprocess"
+        )
+        val imports = mutableSetOf<String>()
+        target.readLines(Charsets.UTF_8).forEach { line ->
+            val s = line.trim()
+            val fromMatch = Regex("^from\\s+([a-zA-Z0-9_]+)").find(s)
+            val impMatch = Regex("^import\\s+([a-zA-Z0-9_]+)").find(s)
+            val mod = fromMatch?.groupValues?.get(1) ?: impMatch?.groupValues?.get(1)
+            if (mod != null && mod !in stdLib) {
+                imports.add(mapModuleToPipPackage(mod))
+            }
+        }
+        if (imports.isEmpty()) {
+            appendLog("[PyDeps] No external third-party imports found in ${target.name}.\n")
+            return
+        }
+        val pkgs = imports.joinToString(" ")
+        appendLog("[PyDeps] Detected dependencies: $pkgs\n")
+        installPythonPackageFromRepos(pkgs, null)
+    }
+
+    private fun resolveFile(pathArg: String): File {
+        val f = File(pathArg)
+        return if (f.isAbsolute) f else File(homeDir, pathArg)
+    }
+
+    private fun openFileInTerminal(pathArg: String) {
+        val target = resolveFile(pathArg)
+        if (!target.exists() || target.isDirectory) {
+            appendLog("[File] Not found: ${target.absolutePath}\n")
+            return
+        }
+        try {
+            val content = target.readText(Charsets.UTF_8)
+            appendLog("\n--- ${target.name} (${target.length()} bytes) ---\n$content\n--- end of ${target.name} ---\n")
+        } catch (e: Exception) {
+            appendLog("[File] Read error: ${e.message}\n")
+        }
+    }
+
+    private fun appendToFile(fileName: String, lineText: String) {
+        val target = resolveFile(fileName)
+        try {
+            target.parentFile?.mkdirs()
+            target.appendText(lineText + "\n", Charsets.UTF_8)
+            appendLog("[File] Appended line to ${target.absolutePath}\n")
+        } catch (e: Exception) {
+            appendLog("[File] Write error: ${e.message}\n")
+        }
+    }
+
+    private fun installPackageWithDeps(rootPkgName: String) {
+        thread {
+            val cacheDir = File(homeDir, "pkg_cache").apply { mkdirs() }
+            val indexCache = mutableMapOf<String, Map<String, RepoPackageInfo>>()
+
+            for (repo in repoUrls) {
+                val base = repo.trimEnd('/')
+                val packagesIndexUrl = "$base/dists/stable/main/binary-aarch64/Packages"
+                try {
+                    val indexText = downloadText(packagesIndexUrl)
+                    indexCache[base] = parsePackagesIndex(indexText)
+                } catch (_: Exception) {
                 }
             }
 
-            appendLog("[Repo] Package '$pkgName' not found in configured repos. Use 'repo-add <url>' to add another repo.\n")
+            val visited = mutableSetOf<String>()
+            val queue = ArrayDeque<String>()
+            queue.add(rootPkgName)
+
+            while (queue.isNotEmpty()) {
+                val pkgName = queue.removeFirst()
+                if (!visited.add(pkgName)) continue
+
+                var installedThisPkg = false
+                for (repo in repoUrls) {
+                    val base = repo.trimEnd('/')
+                    val pkgMap = indexCache[base]
+                    val info = pkgMap?.get(pkgName)
+
+                    if (info != null) {
+                        val debUrl = "$base/${info.filename}"
+                        val outDeb = File(cacheDir, info.filename.substringAfterLast("/"))
+                        appendLog("[Deps] Downloading '$pkgName' ($debUrl)...\n")
+                        try {
+                            downloadToFile(debUrl, outDeb)
+                            appendLog("[Download Complete] Saved ${outDeb.name} (${outDeb.length()} bytes)\n")
+                            unpackArchiveToPrefix(outDeb, cacheDir)
+                            info.depends.forEach { dep ->
+                                if (dep !in visited) queue.addLast(dep)
+                            }
+                            installedThisPkg = true
+                            break
+                        } catch (e: Exception) {
+                            appendLog("[Repo] Failed '$pkgName' from $base: ${e.message}\n")
+                        }
+                    } else {
+                        val firstLetter = pkgName.first().lowercaseChar()
+                        val fallbackCandidates = listOf(
+                            "$base/pool/main/$firstLetter/$pkgName/${pkgName}_aarch64.deb",
+                            "$base/pool/main/$firstLetter/$pkgName/$pkgName.tar.gz"
+                        )
+                        for (cand in fallbackCandidates) {
+                            try {
+                                val outFile = File(cacheDir, cand.substringAfterLast("/"))
+                                downloadToFile(cand, outFile)
+                                appendLog("[Download Complete] Saved ${outFile.name} (${outFile.length()} bytes)\n")
+                                unpackArchiveToPrefix(outFile, cacheDir)
+                                installedThisPkg = true
+                                break
+                            } catch (_: Exception) {
+                            }
+                        }
+                        if (installedThisPkg) break
+                    }
+                }
+
+                if (!installedThisPkg) {
+                    appendLog("[Deps] Skipped/not found: '$pkgName'\n")
+                }
+            }
+
+            appendLog("[Deps] Finished installing '$rootPkgName' and its resolved dependencies.\n")
         }
+    }
+
+    private fun parsePackagesIndex(indexText: String): Map<String, RepoPackageInfo> {
+        val result = mutableMapOf<String, RepoPackageInfo>()
+        val blocks = indexText.split("\n\n")
+        for (block in blocks) {
+            if (block.isBlank()) continue
+            var name: String? = null
+            var filename: String? = null
+            val deps = mutableListOf<String>()
+
+            for (line in block.lines()) {
+                when {
+                    line.startsWith("Package: ") -> name = line.removePrefix("Package: ").trim()
+                    line.startsWith("Filename: ") -> filename = line.removePrefix("Filename: ").trim()
+                    line.startsWith("Depends: ") -> {
+                        val rawDeps = line.removePrefix("Depends: ").split(",")
+                        for (part in rawDeps) {
+                            val firstChoice = part.split("|").first().trim()
+                            val cleanPkg = firstChoice.substringBefore("(").trim()
+                            if (cleanPkg.isNotEmpty()) {
+                                deps.add(cleanPkg)
+                            }
+                        }
+                    }
+                }
+            }
+            if (name != null && filename != null) {
+                result[name] = RepoPackageInfo(name, filename, deps)
+            }
+        }
+        return result
     }
 
     private fun unpackArchiveToPrefix(archiveFile: File, workDir: File) {
         try {
             appendLog("[Repo] Unpacking ${archiveFile.name} into ${prefixDir.absolutePath}...\n")
             if (archiveFile.name.endsWith(".deb")) {
-                // Извлекаем data.tar.* из .deb (ar-архива) и распаковываем в $PREFIX
                 val arProc = ProcessBuilder(
                     "/system/bin/sh", "-c",
                     "cd '${workDir.absolutePath}' && ar -x '${archiveFile.absolutePath}' 2>/dev/null || true"
@@ -339,7 +950,7 @@ class MainActivity : AppCompatActivity() {
                     val untar = ProcessBuilder(
                         "/system/bin/sh", "-c",
                         "tar $tarFlags '${dataTar.absolutePath}' -C '${prefixDir.absolutePath}' --strip-components=2 2>/dev/null || " +
-                        "tar $tarFlags '${dataTar.absolutePath}' -C '${prefixDir.absolutePath}' 2>/dev/null"
+                            "tar $tarFlags '${dataTar.absolutePath}' -C '${prefixDir.absolutePath}' 2>/dev/null"
                     ).redirectErrorStream(true).start()
                     untar.waitFor()
                 }
@@ -353,7 +964,7 @@ class MainActivity : AppCompatActivity() {
                 "/system/bin/chmod", "-R", "755", File(prefixDir, "bin").absolutePath
             ).start().waitFor()
 
-            appendLog("[Repo] Installed ${archiveFile.name}!\n")
+            appendLog("[Installed] ${archiveFile.name} is ready in ${prefixDir.absolutePath}/bin!\n")
         } catch (e: Exception) {
             appendLog("[Repo] Unpack error: ${e.message}\n")
         }
@@ -395,14 +1006,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun appendLog(text: String) {
+        appendToTab(activeTabIndex, text)
+    }
+
+    private fun appendToTab(tabIdx: Int, text: String) {
+        if (tabIdx !in tabs.indices) return
+        tabs[tabIdx].log.append(text)
         runOnUiThread {
-            outputView.append(text)
-            scrollView.post { scrollView.fullScroll(ScrollView.FOCUS_DOWN) }
+            if (tabIdx == activeTabIndex) {
+                outputView.append(text)
+                scrollView.post { scrollView.fullScroll(ScrollView.FOCUS_DOWN) }
+            }
         }
     }
 
     private fun sendRaw(bytes: ByteArray) {
-        thread {
+        writeExecutor.execute {
             try {
                 ptyOut?.write(bytes)
                 ptyOut?.flush()
