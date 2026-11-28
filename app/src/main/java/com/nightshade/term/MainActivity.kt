@@ -539,9 +539,9 @@ class MainActivity : AppCompatActivity() {
             val pyBin = findPythonBinary()
             if (pyBin != null) {
                 appendToTab(originTab, "[PydroidMode] Found Python binary: $pyBin (via linker64)\n")
-                runDirectShellCommand(
-                    buildPythonLauncherCmd("--version && ${buildPythonLauncherCmd("-m pip --version || ${buildPythonLauncherCmd("-m ensurepip --upgrade || true')}")}")
-                )
+                val verCmd = buildPythonLauncherCmd("--version")
+                val pipCmd = buildPythonLauncherCmd("-m pip --version || ${buildPythonLauncherCmd("-m ensurepip --upgrade || true")}")
+                runDirectShellCommand("$verCmd && $pipCmd")
             } else {
                 appendToTab(originTab, "[PydroidMode] python3.14 binary not found after unpacking. Check prefix contents via: ls -la '${prefixDir.absolutePath}/bin'\n")
             }
