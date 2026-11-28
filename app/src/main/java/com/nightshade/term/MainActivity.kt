@@ -36,8 +36,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var prefixDir: File
     private var ptyOut: FileOutputStream? = null
 
-    private val defaultBootstrapUrl =
-        "https://github.com/Vyacheslav20K/NightShade-Term/releases/download/v1.0/python-android-arm64.tar.gz"
+    // Внешние репозитории (базовые URL без завершающего слэша)
+    private val repoUrls = mutableListOf(
+        "https://packages.termux.dev/apt/termux-main",
+        "https://mirrors.tuna.tsinghua.edu.cn/termux/termux-packages-24",
+        "https://mirror.iscas.ac.cn/termux/termux-packages-24"
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -79,8 +83,8 @@ class MainActivity : AppCompatActivity() {
             setPadding(20, 20, 20, 20)
             setTextIsSelectable(true)
             text = "Welcome to ${getString(R.string.app_name)}!\n" +
-                "Type 'lang-help' for runpy/runc/runcpp/runjava/runjs.\n" +
-                "Type 'setup-py' or 'setup-py <url>' to install Python.\n\n"
+                "Repo commands: repo-list, repo-add <url>, pkg-install <pkg>\n" +
+                "Run commands: runpy, runc, runcpp, runjava, runjs, lang-help\n\n"
         }
         scrollView.addView(outputView)
         root.addView(scrollView)
@@ -104,7 +108,7 @@ class MainActivity : AppCompatActivity() {
         addQuickBtn("CTRL+C") { sendRaw(byteArrayOf(3)) }
         addQuickBtn("TAB") { sendRaw(byteArrayOf(9)) }
         addQuickBtn("CLEAR") { outputView.text = "" }
-        addQuickBtn("SETUP PY") { installPythonBootstrap(defaultBootstrapUrl) }
+        addQuickBtn("SETUP PY") { installPackageFromRepos("python") }
         root.addView(quickBar)
 
         val inputRow = LinearLayout(this).apply {
@@ -185,30 +189,42 @@ class MainActivity : AppCompatActivity() {
         inputField.text.clear()
         val trimmed = raw.trim()
 
-        if (trimmed == "setup-py") {
-            installPythonBootstrap(defaultBootstrapUrl)
+        if (trimmed == "repo-list") {
+            val sb = StringBuilder("\n[Repositories]\n")
+            repoUrls.forEachIndexed { i, url -> sb.append("  ${i + 1}. $url\n") }
+            sb.append("\n")
+            appendLog(sb.toString())
             return
         }
 
-        if (trimmed.startsWith("setup-py ")) {
-            val customUrl = trimmed.removePrefix("setup-py ").trim()
-            if (customUrl.isNotEmpty()) {
-                installPythonBootstrap(customUrl)
-            } else {
-                appendLog("[NightShade Term] Usage: setup-py <direct_url_to_tar_gz>\n")
+        if (trimmed.startsWith("repo-add ")) {
+            val newRepo = trimmed.removePrefix("repo-add ").trim().trimEnd('/')
+            if (newRepo.isNotEmpty()) {
+                repoUrls.add(0, newRepo)
+                appendLog("\n[Repo] Added: $newRepo\n")
+            }
+            return
+        }
+
+        if (trimmed.startsWith("pkg-install ")) {
+            val pkgName = trimmed.removePrefix("pkg-install ").trim()
+            if (pkgName.isNotEmpty()) {
+                installPackageFromRepos(pkgName)
             }
             return
         }
 
         if (trimmed == "lang-help") {
             appendLog(
-                "\n[Runner Commands]\n" +
-                "  setup-py [url]      - download & extract Python runtime\n" +
-                "  runpy <file.py>     - run Python script\n" +
-                "  runc <file.c>       - compile & run C\n" +
-                "  runcpp <file.cpp>   - compile & run C++\n" +
-                "  runjava <file.java> - compile & run Java\n" +
-                "  runjs <file.js>     - run JavaScript (Node)\n\n"
+                "\n[Commands]\n" +
+                "  repo-list            - list external repositories\n" +
+                "  repo-add <url>       - add external repository\n" +
+                "  pkg-install <name>   - download & unpack package from repos\n" +
+                "  runpy <file.py>      - run Python script\n" +
+                "  runc <file.c>        - compile & run C\n" +
+                "  runcpp <file.cpp>    - compile & run C++\n" +
+                "  runjava <file.java>  - compile & run Java\n" +
+                "  runjs <file.js>      - run JavaScript (Node)\n\n"
             )
             return
         }
@@ -244,48 +260,138 @@ class MainActivity : AppCompatActivity() {
         sendRaw((mappedCommand + "\n").toByteArray(Charsets.UTF_8))
     }
 
-    private fun installPythonBootstrap(bootstrapUrl: String) {
-        val archiveFile = File(homeDir, "python_bootstrap.tar.gz")
-
-        appendLog("\n[NightShade Term] Downloading from:\n$bootstrapUrl\n")
+    private fun installPackageFromRepos(pkgName: String) {
         thread {
-            try {
-                val conn = (URL(bootstrapUrl).openConnection() as HttpURLConnection).apply {
-                    instanceFollowRedirects = true
-                    connectTimeout = 15000
-                    readTimeout = 30000
-                    setRequestProperty("User-Agent", "NightShade-Term")
-                }
-                val code = conn.responseCode
-                if (code !in 200..299) {
-                    throw RuntimeException("HTTP $code (${conn.responseMessage})")
+            val firstLetter = pkgName.first().lowercaseChar()
+            val cacheDir = File(homeDir, "pkg_cache").apply { mkdirs() }
+
+            for (repo in repoUrls) {
+                val base = repo.trimEnd('/')
+                val packagesIndexUrl = "$base/dists/stable/main/binary-aarch64/Packages"
+                appendLog("\n[Repo] Checking $base for '$pkgName'...\n")
+
+                var debFile: File? = null
+                try {
+                    val indexText = downloadText(packagesIndexUrl)
+                    val filenameLine = indexText.lineSequence()
+                        .dropWhile { it != "Package: $pkgName" }
+                        .takeWhile { it.isNotEmpty() }
+                        .firstOrNull { it.startsWith("Filename: ") }
+
+                    if (filenameLine != null) {
+                        val relPath = filenameLine.removePrefix("Filename: ").trim()
+                        val debUrl = "$base/$relPath"
+                        val outDeb = File(cacheDir, relPath.substringAfterLast("/"))
+                        appendLog("[Repo] Downloading $debUrl...\n")
+                        downloadToFile(debUrl, outDeb)
+                        debFile = outDeb
+                    }
+                } catch (e: Exception) {
+                    appendLog("[Repo] Index/download skip (${e.javaClass.simpleName}): ${e.message}\n")
                 }
 
-                conn.inputStream.use { input ->
-                    FileOutputStream(archiveFile).use { output ->
-                        input.copyTo(output)
+                // Резервный прямой путь в пуле репозитория, если Packages не распарсился
+                if (debFile == null) {
+                    val fallbackCandidates = listOf(
+                        "$base/pool/main/$firstLetter/$pkgName/${pkgName}_aarch64.deb",
+                        "$base/pool/main/$firstLetter/$pkgName/$pkgName.tar.gz"
+                    )
+                    for (cand in fallbackCandidates) {
+                        try {
+                            val outFile = File(cacheDir, cand.substringAfterLast("/"))
+                            downloadToFile(cand, outFile)
+                            debFile = outFile
+                            break
+                        } catch (_: Exception) {
+                        }
                     }
                 }
-                conn.disconnect()
 
-                appendLog("[NightShade Term] Extracting runtime to ${prefixDir.absolutePath}...\n")
-                val proc = ProcessBuilder(
-                    "/system/bin/tar", "-xzf", archiveFile.absolutePath, "-C", prefixDir.absolutePath
-                ).redirectErrorStream(true).start()
-                val exitCode = proc.waitFor()
-                if (exitCode != 0) {
-                    throw RuntimeException("tar exited with code $exitCode")
+                if (debFile != null && debFile.exists() && debFile.length() > 0) {
+                    unpackArchiveToPrefix(debFile, cacheDir)
+                    return@thread
                 }
+            }
 
-                ProcessBuilder("/system/bin/chmod", "-R", "755", File(prefixDir, "bin").absolutePath)
-                    .start().waitFor()
-                archiveFile.delete()
+            appendLog("[Repo] Package '$pkgName' not found in configured repos. Use 'repo-add <url>' to add another repo.\n")
+        }
+    }
 
-                appendLog("[NightShade Term] Ready! Try: python3 -m pip install aiogram discord.py\n")
-            } catch (e: Exception) {
-                appendLog("[NightShade Term] Error (${e.javaClass.simpleName}): ${e.message}\n")
+    private fun unpackArchiveToPrefix(archiveFile: File, workDir: File) {
+        try {
+            appendLog("[Repo] Unpacking ${archiveFile.name} into ${prefixDir.absolutePath}...\n")
+            if (archiveFile.name.endsWith(".deb")) {
+                // Извлекаем data.tar.* из .deb (ar-архива) и распаковываем в $PREFIX
+                val arProc = ProcessBuilder(
+                    "/system/bin/sh", "-c",
+                    "cd '${workDir.absolutePath}' && ar -x '${archiveFile.absolutePath}' 2>/dev/null || true"
+                ).redirectErrorStream(true).start()
+                arProc.waitFor()
+
+                val dataTar = workDir.listFiles()?.firstOrNull { it.name.startsWith("data.tar.") }
+                if (dataTar != null) {
+                    val tarFlags = when {
+                        dataTar.name.endsWith(".xz") -> "-xJf"
+                        dataTar.name.endsWith(".gz") -> "-xzf"
+                        dataTar.name.endsWith(".zst") -> "--zstd -xf"
+                        else -> "-xf"
+                    }
+                    val untar = ProcessBuilder(
+                        "/system/bin/sh", "-c",
+                        "tar $tarFlags '${dataTar.absolutePath}' -C '${prefixDir.absolutePath}' --strip-components=2 2>/dev/null || " +
+                        "tar $tarFlags '${dataTar.absolutePath}' -C '${prefixDir.absolutePath}' 2>/dev/null"
+                    ).redirectErrorStream(true).start()
+                    untar.waitFor()
+                }
+            } else if (archiveFile.name.endsWith(".tar.gz") || archiveFile.name.endsWith(".tgz")) {
+                ProcessBuilder(
+                    "/system/bin/tar", "-xzf", archiveFile.absolutePath, "-C", prefixDir.absolutePath
+                ).redirectErrorStream(true).start().waitFor()
+            }
+
+            ProcessBuilder(
+                "/system/bin/chmod", "-R", "755", File(prefixDir, "bin").absolutePath
+            ).start().waitFor()
+
+            appendLog("[Repo] Installed ${archiveFile.name}!\n")
+        } catch (e: Exception) {
+            appendLog("[Repo] Unpack error: ${e.message}\n")
+        }
+    }
+
+    private fun downloadText(urlStr: String): String {
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = true
+            connectTimeout = 15000
+            readTimeout = 20000
+            setRequestProperty("User-Agent", "NightShade-Term")
+        }
+        val code = conn.responseCode
+        if (code !in 200..299) {
+            conn.disconnect()
+            throw RuntimeException("HTTP $code")
+        }
+        return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }.also { conn.disconnect() }
+    }
+
+    private fun downloadToFile(urlStr: String, outFile: File) {
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = true
+            connectTimeout = 15000
+            readTimeout = 30000
+            setRequestProperty("User-Agent", "NightShade-Term")
+        }
+        val code = conn.responseCode
+        if (code !in 200..299) {
+            conn.disconnect()
+            throw RuntimeException("HTTP $code")
+        }
+        conn.inputStream.use { input ->
+            FileOutputStream(outFile).use { output ->
+                input.copyTo(output)
             }
         }
+        conn.disconnect()
     }
 
     private fun appendLog(text: String) {
