@@ -79,6 +79,27 @@ class MainActivity : AppCompatActivity() {
     )
     private val envProfiles = mutableMapOf<String, Map<String, String>>()
 
+    private val baseBootstrapPackages = listOf(
+        "python",
+        "python-pip",
+        "ca-certificates",
+        "openssl",
+        "zlib",
+        "libffi",
+        "gdbm",
+        "libandroid-posix-semaphore",
+        "libandroid-support",
+        "libbz2",
+        "libcrypt",
+        "libexpat",
+        "liblzma",
+        "libsqlite",
+        "ncurses",
+        "ncurses-ui-libs",
+        "readline",
+        "zstd"
+    )
+
     private val repoUrls = mutableListOf(
         "https://packages.termux.dev/apt/termux-main",
         "https://mirrors.tuna.tsinghua.edu.cn/termux/termux-packages-24",
@@ -302,14 +323,56 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun ensureSslAndCertifi(originTab: Int) {
+        val certFile = File(prefixDir, "etc/tls/cert.pem")
+        if (!certFile.exists()) {
+            appendToTab(originTab, "[SSL] Warning: ${certFile.absolutePath} not found yet.\n")
+            return
+        }
+
+        try {
+            ProcessBuilder("/system/bin/chmod", "644", certFile.absolutePath)
+                .redirectErrorStream(true)
+                .start()
+                .waitFor()
+        } catch (_: Exception) {
+            certFile.setReadable(true, false)
+        }
+
+        val vendorCertifiDir = File(prefixDir, "lib/python3.14/site-packages/pip/_vendor/certifi")
+        val targetCaCert = File(vendorCertifiDir, "cacert.pem")
+        try {
+            if (!vendorCertifiDir.exists()) vendorCertifiDir.mkdirs()
+            if (targetCaCert.exists()) targetCaCert.delete()
+
+            val lnCode = ProcessBuilder(
+                "/system/bin/ln", "-sf", certFile.absolutePath, targetCaCert.absolutePath
+            ).redirectErrorStream(true).start().waitFor()
+
+            if (lnCode != 0 || !targetCaCert.exists()) {
+                certFile.copyTo(targetCaCert, overwrite = true)
+            }
+            appendToTab(originTab, "[SSL] cert.pem (0644) & cacert.pem linked for pip.\n")
+        } catch (e: Exception) {
+            try {
+                certFile.copyTo(targetCaCert, overwrite = true)
+            } catch (_: Exception) {
+                appendToTab(originTab, "[SSL] Failed to link cacert.pem: ${e.message}\n")
+            }
+        }
+    }
+
     private fun buildEnvPrefix(): String {
         val pyHome = prefixDir.absolutePath
+        val certPath = "${prefixDir.absolutePath}/etc/tls/cert.pem"
         return "export HOME='${homeDir.absolutePath}' " +
             "PREFIX='${prefixDir.absolutePath}' " +
             "PYTHONHOME='$pyHome' " +
             "TMPDIR='${prefixDir.absolutePath}/tmp' " +
             "PATH='${prefixDir.absolutePath}/bin:/system/bin:/system/xbin' " +
             "LD_LIBRARY_PATH='${prefixDir.absolutePath}/lib' " +
+            "SSL_CERT_FILE='$certPath' " +
+            "REQUESTS_CA_BUNDLE='$certPath' " +
             "PIP_BREAK_SYSTEM_PACKAGES=1 " +
             "PYTHONUNBUFFERED=1; "
     }
@@ -318,6 +381,10 @@ class MainActivity : AppCompatActivity() {
         val linker = "/system/bin/linker64"
         val pyBin = findPythonBinary() ?: "${prefixDir.absolutePath}/bin/python3.14"
         return buildEnvPrefix() + "'$linker' '$pyBin' $args"
+    }
+
+    private fun buildPipLauncherCmd(pipArgs: String): String {
+        return buildPythonLauncherCmd("-m pip $pipArgs")
     }
 
     private fun updateHeaderText() {
@@ -531,17 +598,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupPythonEnvironment() {
         val originTab = activeTabIndex
-        appendToTab(originTab, "[PydroidMode] Preparing Python environment & dependencies...\n")
+        appendToTab(originTab, "[PydroidMode] Preparing Python 3.14, pip, ca-certificates & pkg deps...\n")
         thread {
             val indexCache = loadAllRepoIndexes(originTab)
-            downloadAndUnpackQueue(listOf("python", "python-pip", "openssl", "zlib", "libffi"), indexCache, originTab)
+            downloadAndUnpackQueue(baseBootstrapPackages, indexCache, originTab)
+            ensureSslAndCertifi(originTab)
 
             val pyBin = findPythonBinary()
             if (pyBin != null) {
                 appendToTab(originTab, "[PydroidMode] Found Python binary: $pyBin (via linker64)\n")
                 val verCmd = buildPythonLauncherCmd("--version")
-                val pipCmd = buildPythonLauncherCmd("-m pip --version || ${buildPythonLauncherCmd("-m ensurepip --upgrade || true")}")
-                runDirectShellCommand("$verCmd && $pipCmd")
+                val pipVerCmd = buildPipLauncherCmd("--version")
+                runDirectShellCommand("$verCmd && $pipVerCmd")
             } else {
                 appendToTab(originTab, "[PydroidMode] python3.14 binary not found after unpacking. Check prefix contents via: ls -la '${prefixDir.absolutePath}/bin'\n")
             }
@@ -556,6 +624,11 @@ class MainActivity : AppCompatActivity() {
             File(prefixDir, "files/usr/bin/python3.14")
         )
         return candidates.firstOrNull { it.exists() }?.absolutePath
+    }
+
+    private fun isPythonEnvReady(): Boolean {
+        return findPythonBinary() != null &&
+            File(prefixDir, "lib/python3.14/site-packages/pip").exists()
     }
 
     private fun handlePkgCommand(argLine: String) {
@@ -606,7 +679,9 @@ class MainActivity : AppCompatActivity() {
         appendLog("$ $trimmed\n")
 
         when {
-            trimmed == "setup-py" || trimmed == "py-setup" -> {
+            trimmed.equals("setup-py", ignoreCase = true) ||
+                trimmed.equals("py-setup", ignoreCase = true) ||
+                trimmed.equals("SETUP PY", ignoreCase = true) -> {
                 setupPythonEnvironment()
                 return
             }
@@ -973,10 +1048,12 @@ class MainActivity : AppCompatActivity() {
                     .start().waitFor()
             }
 
-            if (findPythonBinary() == null) {
-                appendToTab(originTab, "[PyRunner] Python not found. Run 'setup-py' first.\n")
-                return@thread
+            if (!isPythonEnvReady()) {
+                appendToTab(originTab, "[PyRunner] Python/pip not ready -> running auto bootstrap...\n")
+                val indexCache = loadAllRepoIndexes(originTab)
+                downloadAndUnpackQueue(baseBootstrapPackages, indexCache, originTab)
             }
+            ensureSslAndCertifi(originTab)
 
             val triedPackages = mutableSetOf<String>()
             val maxRetries = 4
@@ -1017,8 +1094,8 @@ class MainActivity : AppCompatActivity() {
                         val extraIndexes = mirrors.drop(1).joinToString(" ") { "--extra-index-url \"$it\"" }
                         val pipProc = ProcessBuilder(
                             "/system/bin/sh", "-c",
-                            buildPythonLauncherCmd(
-                                "-m pip install --break-system-packages --index-url \"$primaryIndex\" $extraIndexes \"$pipPkg\""
+                            buildPipLauncherCmd(
+                                "install --break-system-packages --index-url \"$primaryIndex\" $extraIndexes \"$pipPkg\""
                             )
                         ).redirectErrorStream(true).start()
 
@@ -1089,12 +1166,20 @@ class MainActivity : AppCompatActivity() {
         appendToTab(originTab, "[PyRepo] Installing '$pkgSpec' via mirrors...\n")
         thread {
             try {
+                if (!isPythonEnvReady()) {
+                    appendToTab(originTab, "[PyRepo] Python/pip not found -> auto-installing python, pip, ca-certificates & deps...\n")
+                    val indexCache = loadAllRepoIndexes(originTab)
+                    downloadAndUnpackQueue(baseBootstrapPackages, indexCache, originTab)
+                }
+                ensureSslAndCertifi(originTab)
+
                 if (findPythonBinary() == null) {
-                    appendToTab(originTab, "[pip] ERROR: python3.14 not found. Run: setup-py or pkg install python\n")
+                    appendToTab(originTab, "[pip] ERROR: python3.14 not found after setup.\n")
                     return@thread
                 }
-                val cmd = buildPythonLauncherCmd(
-                    "-m pip install --break-system-packages --index-url \"$primaryIndex\" $extraIndexes $pkgSpec"
+
+                val cmd = buildPipLauncherCmd(
+                    "install --break-system-packages --index-url \"$primaryIndex\" $extraIndexes $pkgSpec"
                 )
 
                 val proc = ProcessBuilder("/system/bin/sh", "-c", cmd)
@@ -1215,6 +1300,9 @@ class MainActivity : AppCompatActivity() {
         thread {
             val indexCache = loadAllRepoIndexes(originTab)
             downloadAndUnpackQueue(rootPkgNames, indexCache, originTab)
+            if (rootPkgNames.any { it in setOf("python", "python-pip", "ca-certificates", "openssl") }) {
+                ensureSslAndCertifi(originTab)
+            }
         }
     }
 
@@ -1458,87 +1546,4 @@ class MainActivity : AppCompatActivity() {
                 val cpOut = cpProc.inputStream.bufferedReader(Charsets.UTF_8).readText().trim()
                 val cpCode = cpProc.waitFor()
                 if (cpCode != 0 && cpOut.isNotEmpty()) {
-                    appendToTab(targetTab, "[Repo] cp warning ($cpCode): $cpOut\n")
-                }
-
-                extractDir.deleteRecursively()
-            } else if (archiveFile.name.endsWith(".tar.gz") || archiveFile.name.endsWith(".tgz")) {
-                val rawTarFile = File(workDir, "uncompressed_tgz.tar")
-                if (decompressTarStream(archiveFile, rawTarFile, targetTab)) {
-                    ProcessBuilder(
-                        "/system/bin/tar", "-xf", rawTarFile.absolutePath, "-C", prefixDir.absolutePath
-                    ).redirectErrorStream(true).start().waitFor()
-                    rawTarFile.delete()
-                }
-            }
-
-            ProcessBuilder(
-                "/system/bin/chmod", "-R", "755", File(prefixDir, "bin").absolutePath
-            ).start().waitFor()
-
-            appendToTab(targetTab, "[Installed] ${archiveFile.name} is ready in ${prefixDir.absolutePath}/bin!\n")
-        } catch (e: Exception) {
-            appendToTab(targetTab, "[Repo] Unpack error: ${e.message}\n")
-        }
-    }
-
-    private fun downloadText(urlStr: String): String {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            instanceFollowRedirects = true
-            connectTimeout = 15000
-            readTimeout = 20000
-            setRequestProperty("User-Agent", "NightShade-Term")
-        }
-        val code = conn.responseCode
-        if (code !in 200..299) {
-            conn.disconnect()
-            throw RuntimeException("HTTP $code")
-        }
-        return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }.also { conn.disconnect() }
-    }
-
-    private fun downloadToFile(urlStr: String, outFile: File) {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            instanceFollowRedirects = true
-            connectTimeout = 15000
-            readTimeout = 30000
-            setRequestProperty("User-Agent", "NightShade-Term")
-        }
-        val code = conn.responseCode
-        if (code !in 200..299) {
-            conn.disconnect()
-            throw RuntimeException("HTTP $code")
-        }
-        conn.inputStream.use { input ->
-            FileOutputStream(outFile).use { output ->
-                input.copyTo(output)
-            }
-        }
-        conn.disconnect()
-    }
-
-    private fun appendLog(text: String) {
-        appendToTab(activeTabIndex, text)
-    }
-
-    private fun appendToTab(tabIdx: Int, text: String) {
-        if (tabIdx !in tabs.indices) return
-        tabs[tabIdx].log.append(text)
-        runOnUiThread {
-            if (tabIdx == activeTabIndex) {
-                outputView.append(text)
-                scrollView.post { scrollView.fullScroll(ScrollView.FOCUS_DOWN) }
-            }
-        }
-    }
-
-    private fun sendRaw(bytes: ByteArray) {
-        writeExecutor.execute {
-            try {
-                ptyOut?.write(bytes)
-                ptyOut?.flush()
-            } catch (_: Exception) {
-            }
-        }
-    }
-}
+                    appendToTab(targetTab
