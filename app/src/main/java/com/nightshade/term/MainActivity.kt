@@ -685,6 +685,10 @@ class MainActivity : AppCompatActivity() {
                 setupPythonEnvironment()
                 return
             }
+            trimmed == "pip" -> {
+                runDirectShellCommand(buildPipLauncherCmd("--help"))
+                return
+            }
             trimmed == "perm-storage" -> {
                 requestStoragePermissionsIfNeeded()
                 return
@@ -1095,7 +1099,7 @@ class MainActivity : AppCompatActivity() {
                         val pipProc = ProcessBuilder(
                             "/system/bin/sh", "-c",
                             buildPipLauncherCmd(
-                                "install --break-system-packages --index-url \"$primaryIndex\" $extraIndexes \"$pipPkg\""
+                                "install --break-system-packages --only-binary=:all: --index-url \"$primaryIndex\" $extraIndexes \"$pipPkg\""
                             )
                         ).redirectErrorStream(true).start()
 
@@ -1178,11 +1182,42 @@ class MainActivity : AppCompatActivity() {
                     return@thread
                 }
 
-                val cmd = buildPipLauncherCmd(
+                val wheelOnlyCmd = buildPipLauncherCmd(
+                    "install --break-system-packages --only-binary=:all: --index-url \"$primaryIndex\" $extraIndexes $pkgSpec"
+                )
+                val wheelProc = ProcessBuilder("/system/bin/sh", "-c", wheelOnlyCmd)
+                    .directory(homeDir)
+                    .redirectErrorStream(true)
+                    .start()
+
+                val wheelOutput = StringBuilder()
+                wheelProc.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                    var line: String?
+                    while (reader.readLine().also { line = it } != null) {
+                        val clean = line!!.replace(Regex("\u001B\\[[;\\d]*[A-Za-z]"), "")
+                        wheelOutput.append(clean).append("\n")
+                        appendToTab(originTab, "[pip] $clean\n")
+                    }
+                }
+                val wheelCode = wheelProc.waitFor()
+                if (wheelCode == 0) {
+                    appendToTab(originTab, "[PyRepo] Finished with exit code 0.\n")
+                    return@thread
+                }
+
+                if (wheelOutput.contains("No matching distribution found")) {
+                    appendToTab(
+                        originTab,
+                        "[PyRepo] No binary wheel found for some dependency (e.g. pydantic-core on cp314/arm64). " +
+                            "Source build in sandbox is unsupported without native toolchain/wheels.\n"
+                    )
+                    return@thread
+                }
+
+                val fallbackCmd = buildPipLauncherCmd(
                     "install --break-system-packages --index-url \"$primaryIndex\" $extraIndexes $pkgSpec"
                 )
-
-                val proc = ProcessBuilder("/system/bin/sh", "-c", cmd)
+                val proc = ProcessBuilder("/system/bin/sh", "-c", fallbackCmd)
                     .directory(homeDir)
                     .redirectErrorStream(true)
                     .start()
