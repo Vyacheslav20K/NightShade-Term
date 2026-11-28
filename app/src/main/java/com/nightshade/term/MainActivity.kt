@@ -314,6 +314,12 @@ class MainActivity : AppCompatActivity() {
             "PYTHONUNBUFFERED=1; "
     }
 
+    private fun buildPythonLauncherCmd(args: String): String {
+        val linker = "/system/bin/linker64"
+        val pyBin = findPythonBinary() ?: "${prefixDir.absolutePath}/bin/python3.14"
+        return buildEnvPrefix() + "'$linker' '$pyBin' $args"
+    }
+
     private fun updateHeaderText() {
         val dirPath = currentTab().currentDir.ifEmpty { homeDir.absolutePath }
         val displayDir = if (dirPath == homeDir.absolutePath) "~/" else dirPath
@@ -325,7 +331,9 @@ class MainActivity : AppCompatActivity() {
             "mkdir -p \"\$TMPDIR\"; " +
             "cd \"\$HOME\"; " +
             "alias ll='ls -la'; " +
-            "alias py='python3'\n"
+            "alias py='/system/bin/linker64 ${prefixDir.absolutePath}/bin/python3.14'; " +
+            "alias python='/system/bin/linker64 ${prefixDir.absolutePath}/bin/python3.14'; " +
+            "alias python3='/system/bin/linker64 ${prefixDir.absolutePath}/bin/python3.14'\n"
         sendRaw(envCmd.toByteArray(Charsets.UTF_8))
     }
 
@@ -530,19 +538,22 @@ class MainActivity : AppCompatActivity() {
 
             val pyBin = findPythonBinary()
             if (pyBin != null) {
-                appendToTab(originTab, "[PydroidMode] Found Python binary: $pyBin\n")
-                runDirectShellCommand("'$pyBin' --version && ('$pyBin' -m pip --version || '$pyBin' -m ensurepip --upgrade || true)")
+                appendToTab(originTab, "[PydroidMode] Found Python binary: $pyBin (via linker64)\n")
+                runDirectShellCommand(
+                    buildPythonLauncherCmd("--version && ${buildPythonLauncherCmd("-m pip --version || ${buildPythonLauncherCmd("-m ensurepip --upgrade || true')}")}")
+                )
             } else {
-                appendToTab(originTab, "[PydroidMode] python3 binary not found after unpacking. Check prefix contents via: ls -la '${prefixDir.absolutePath}/bin'\n")
+                appendToTab(originTab, "[PydroidMode] python3.14 binary not found after unpacking. Check prefix contents via: ls -la '${prefixDir.absolutePath}/bin'\n")
             }
         }
     }
 
     private fun findPythonBinary(): String? {
         val candidates = listOf(
+            File(prefixDir, "bin/python3.14"),
             File(prefixDir, "bin/python3"),
             File(prefixDir, "bin/python"),
-            File(prefixDir, "files/usr/bin/python3")
+            File(prefixDir, "files/usr/bin/python3.14")
         )
         return candidates.firstOrNull { it.exists() }?.absolutePath
     }
@@ -603,12 +614,21 @@ class MainActivity : AppCompatActivity() {
                 requestStoragePermissionsIfNeeded()
                 return
             }
-            trimmed == "python" || trimmed == "python3" -> {
+            trimmed == "python" || trimmed == "python3" || trimmed == "python3.14" -> {
                 val pyBin = findPythonBinary()
                 if (pyBin != null) {
-                    runDirectShellCommand("'$pyBin' --version")
+                    runDirectShellCommand(buildPythonLauncherCmd("--version"))
                 } else {
                     appendLog("[PyRunner] Python not found. Run 'setup-py' or 'pkg install python' first.\n")
+                }
+                return
+            }
+            trimmed.startsWith("python ") || trimmed.startsWith("python3 ") || trimmed.startsWith("python3.14 ") -> {
+                val argsPart = trimmed.replaceFirst(Regex("^(python3(?:\\.14)?|python)\\s+"), "").trim()
+                if (argsPart.startsWith("main.py")) {
+                    runPythonWithAutoInstall(argsPart, makeExecutable = false)
+                } else {
+                    runDirectShellCommand(buildPythonLauncherCmd(argsPart))
                 }
                 return
             }
@@ -873,17 +893,12 @@ class MainActivity : AppCompatActivity() {
                 runPythonWithAutoInstall(target, makeExecutable = false)
                 return
             }
-            trimmed.startsWith("python main.py") || trimmed.startsWith("python3 main.py") -> {
-                val extraArgs = trimmed.replaceFirst(Regex("^(python3?|python3\\.\\d+)\\s+main\\.py"), "").trim()
-                val target = if (extraArgs.isEmpty()) "main.py" else "main.py $extraArgs"
-                runPythonWithAutoInstall(target, makeExecutable = false)
-                return
-            }
             trimmed == "venv-on" -> {
                 val venvCmd = if (File(homeDir, "venv/bin/python3").exists()) {
                     "export PATH='${homeDir.absolutePath}/venv/bin:\$PATH' PYTHONUNBUFFERED=1"
                 } else {
-                    "python3 -m venv '${homeDir.absolutePath}/venv' && export PATH='${homeDir.absolutePath}/venv/bin:\$PATH' PYTHONUNBUFFERED=1"
+                    buildPythonLauncherCmd("-m venv '${homeDir.absolutePath}/venv'") +
+                        " && export PATH='${homeDir.absolutePath}/venv/bin:\$PATH' PYTHONUNBUFFERED=1"
                 }
                 runDirectShellCommand(venvCmd)
                 return
@@ -958,15 +973,19 @@ class MainActivity : AppCompatActivity() {
                     .start().waitFor()
             }
 
-            val pyBin = findPythonBinary() ?: "python3"
+            if (findPythonBinary() == null) {
+                appendToTab(originTab, "[PyRunner] Python not found. Run 'setup-py' first.\n")
+                return@thread
+            }
+
             val triedPackages = mutableSetOf<String>()
             val maxRetries = 4
 
             for (attempt in 1..maxRetries) {
-                appendToTab(originTab, "[PyRunner] Running: $pyBin -u $scriptSpec (attempt $attempt/$maxRetries)\n")
+                appendToTab(originTab, "[PyRunner] Running via linker64: -u $scriptSpec (attempt $attempt/$maxRetries)\n")
                 val proc = ProcessBuilder(
                     "/system/bin/sh", "-c",
-                    buildEnvPrefix() + "$pyBin -u $scriptSpec"
+                    buildPythonLauncherCmd("-u $scriptSpec")
                 )
                     .directory(if (workDir.exists()) workDir else homeDir)
                     .redirectErrorStream(true)
@@ -998,8 +1017,9 @@ class MainActivity : AppCompatActivity() {
                         val extraIndexes = mirrors.drop(1).joinToString(" ") { "--extra-index-url \"$it\"" }
                         val pipProc = ProcessBuilder(
                             "/system/bin/sh", "-c",
-                            buildEnvPrefix() +
-                                "$pyBin -m pip install --break-system-packages --index-url \"$primaryIndex\" $extraIndexes \"$pipPkg\""
+                            buildPythonLauncherCmd(
+                                "-m pip install --break-system-packages --index-url \"$primaryIndex\" $extraIndexes \"$pipPkg\""
+                            )
                         ).redirectErrorStream(true).start()
 
                         pipProc.inputStream.bufferedReader(Charsets.UTF_8).use { pReader ->
@@ -1069,13 +1089,13 @@ class MainActivity : AppCompatActivity() {
         appendToTab(originTab, "[PyRepo] Installing '$pkgSpec' via mirrors...\n")
         thread {
             try {
-                val pyBin = findPythonBinary() ?: "python3"
-                val cmd = buildEnvPrefix() +
-                    "if ! command -v \"$pyBin\" >/dev/null 2>&1; then " +
-                    "  echo '[pip] ERROR: python3 not found. Run: setup-py or pkg install python'; " +
-                    "  exit 127; " +
-                    "fi; " +
-                    "\"$pyBin\" -m pip install --break-system-packages --index-url \"$primaryIndex\" $extraIndexes $pkgSpec"
+                if (findPythonBinary() == null) {
+                    appendToTab(originTab, "[pip] ERROR: python3.14 not found. Run: setup-py or pkg install python\n")
+                    return@thread
+                }
+                val cmd = buildPythonLauncherCmd(
+                    "-m pip install --break-system-packages --index-url \"$primaryIndex\" $extraIndexes $pkgSpec"
+                )
 
                 val proc = ProcessBuilder("/system/bin/sh", "-c", cmd)
                     .directory(homeDir)
