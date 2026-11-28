@@ -106,7 +106,7 @@ class MainActivity : AppCompatActivity() {
                 "Working with packages & deps:\n" +
                 "  - Install pkg + deps : pkg install <pkg1> [pkg2...] / pkg-install <pkg>\n" +
                 "  - Install matching   : pkg-all <filter>\n" +
-                "  - Install py lib     : pip install <pkg> / py-install <pkg> [repo_url]\n" +
+                "  - Pydroid-style py   : setup-py / SETUP PY / pip install <pkg> / py-install <pkg>\n" +
                 "  - Auto py deps       : py-deps <script.py>\n" +
                 "  - Repos              : repo-list, repo-add <url>, py-repo-add <url>\n\n" +
                 "Files, tabs & background:\n" +
@@ -214,7 +214,7 @@ class MainActivity : AppCompatActivity() {
             currentTab().log.clear()
             outputView.text = ""
         }
-        addQuickBtn("SETUP PY") { installPackageWithDeps(listOf("python")) }
+        addQuickBtn("SETUP PY") { setupPythonEnvironment() }
         quickBar.addView(quickRow)
         root.addView(quickBar)
 
@@ -266,28 +266,50 @@ class MainActivity : AppCompatActivity() {
 
         setContentView(root)
 
-        val res = createSubprocess("/system/bin/sh", homeDir.absolutePath, prefixDir.absolutePath)
-        val masterFd = res[0]
-        val pfd = ParcelFileDescriptor.adoptFd(masterFd)
-        val ptyIn = FileInputStream(pfd.fileDescriptor)
-        ptyOut = FileOutputStream(pfd.fileDescriptor)
-
-        initShellEnvironment()
-
-        thread(isDaemon = true) {
-            val buffer = ByteArray(4096)
-            while (true) {
-                val read = try {
-                    ptyIn.read(buffer)
-                } catch (e: Exception) {
-                    break
-                }
-                if (read <= 0) break
-                val chunk = String(buffer, 0, read, Charsets.UTF_8)
-                    .replace(Regex("\u001B\\[[;\\d]*[A-Za-z]"), "")
-                appendToTab(activeTabIndex, chunk)
-            }
+        val res = try {
+            createSubprocess("/system/bin/sh", homeDir.absolutePath, prefixDir.absolutePath)
+        } catch (e: Exception) {
+            appendLog("[PTY] createSubprocess failed: ${e.message}\n")
+            IntArray(0)
         }
+
+        val masterFd = res.firstOrNull() ?: -1
+        if (masterFd >= 0) {
+            val pfd = ParcelFileDescriptor.adoptFd(masterFd)
+            val ptyIn = FileInputStream(pfd.fileDescriptor)
+            ptyOut = FileOutputStream(pfd.fileDescriptor)
+
+            initShellEnvironment()
+
+            thread(isDaemon = true) {
+                val buffer = ByteArray(4096)
+                while (true) {
+                    val read = try {
+                        ptyIn.read(buffer)
+                    } catch (_: Exception) {
+                        break
+                    }
+                    if (read <= 0) break
+                    val chunk = String(buffer, 0, read, Charsets.UTF_8)
+                        .replace(Regex("\u001B\\[[;\\d]*[A-Za-z]"), "")
+                    appendToTab(activeTabIndex, chunk)
+                }
+            }
+        } else {
+            appendLog("[PTY] Master FD unavailable; using direct shell runner for commands.\n")
+        }
+    }
+
+    private fun buildEnvPrefix(): String {
+        val pyHome = prefixDir.absolutePath
+        return "export HOME='${homeDir.absolutePath}' " +
+            "PREFIX='${prefixDir.absolutePath}' " +
+            "PYTHONHOME='$pyHome' " +
+            "TMPDIR='${prefixDir.absolutePath}/tmp' " +
+            "PATH='${prefixDir.absolutePath}/bin:/system/bin:/system/xbin' " +
+            "LD_LIBRARY_PATH='${prefixDir.absolutePath}/lib' " +
+            "PIP_BREAK_SYSTEM_PACKAGES=1 " +
+            "PYTHONUNBUFFERED=1; "
     }
 
     private fun updateHeaderText() {
@@ -297,17 +319,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun initShellEnvironment() {
-        val envCmd =
-            "export HOME='${homeDir.absolutePath}' " +
-                "PREFIX='${prefixDir.absolutePath}' " +
-                "TMPDIR='${prefixDir.absolutePath}/tmp' " +
-                "PATH='${prefixDir.absolutePath}/bin:/system/bin:/system/xbin' " +
-                "LD_LIBRARY_PATH='${prefixDir.absolutePath}/lib' " +
-                "PYTHONUNBUFFERED=1; " +
-                "mkdir -p \"\$TMPDIR\"; " +
-                "cd \"\$HOME\"; " +
-                "alias ll='ls -la'; " +
-                "alias py='python3'\n"
+        val envCmd = buildEnvPrefix() +
+            "mkdir -p \"\$TMPDIR\"; " +
+            "cd \"\$HOME\"; " +
+            "alias ll='ls -la'; " +
+            "alias py='python3'\n"
         sendRaw(envCmd.toByteArray(Charsets.UTF_8))
     }
 
@@ -458,13 +474,68 @@ class MainActivity : AppCompatActivity() {
         }
         currentTab().currentDir = canonical.absolutePath
         updateHeaderText()
+        appendLog("[cd] ${canonical.absolutePath}\n")
         sendRaw("cd '${canonical.absolutePath}'\n".toByteArray(Charsets.UTF_8))
+    }
+
+    private fun runDirectShellCommand(command: String) {
+        val originTab = activeTabIndex
+        val workDir = File(currentTab().currentDir.ifEmpty { homeDir.absolutePath })
+        thread {
+            try {
+                val fullCmd = buildEnvPrefix() + command
+                val proc = ProcessBuilder("/system/bin/sh", "-c", fullCmd)
+                    .directory(if (workDir.exists()) workDir else homeDir)
+                    .redirectErrorStream(true)
+                    .start()
+
+                proc.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                    var line: String?
+                    while (reader.readLine().also { line = it } != null) {
+                        val clean = line!!.replace(Regex("\u001B\\[[;\\d]*[A-Za-z]"), "")
+                        appendToTab(originTab, clean + "\n")
+                    }
+                }
+                val code = proc.waitFor()
+                if (code != 0) {
+                    appendToTab(originTab, "[exit $code]\n")
+                }
+            } catch (e: Exception) {
+                appendToTab(originTab, "[sh] Error: ${e.message}\n")
+            }
+        }
+    }
+
+    private fun setupPythonEnvironment() {
+        val originTab = activeTabIndex
+        appendToTab(originTab, "[PydroidMode] Preparing Python environment & dependencies...\n")
+        thread {
+            val indexCache = loadAllRepoIndexes(originTab)
+            downloadAndUnpackQueue(listOf("python", "python-pip", "openssl", "zlib", "libffi"), indexCache, originTab)
+
+            val pyBin = findPythonBinary()
+            if (pyBin != null) {
+                appendToTab(originTab, "[PydroidMode] Found Python binary: $pyBin\n")
+                runDirectShellCommand("'$pyBin' --version && ('$pyBin' -m pip --version || '$pyBin' -m ensurepip --upgrade || true)")
+            } else {
+                appendToTab(originTab, "[PydroidMode] python3 binary not found after unpacking. Check prefix contents via: ls -la '${prefixDir.absolutePath}/bin'\n")
+            }
+        }
+    }
+
+    private fun findPythonBinary(): String? {
+        val candidates = listOf(
+            File(prefixDir, "bin/python3"),
+            File(prefixDir, "bin/python"),
+            File(prefixDir, "files/usr/bin/python3")
+        )
+        return candidates.firstOrNull { it.exists() }?.absolutePath
     }
 
     private fun handlePkgCommand(argLine: String) {
         val parts = argLine.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (parts.isEmpty()) {
-            appendLog("[pkg] Usage: pkg install <pkg1> [pkg2...] | pkg-all <filter> | pkg clean\n")
+            appendLog("[pkg] Usage: pkg install <pkg1> [pkg2...] | pkg-all <filter> | pkg clean | setup-py\n")
             return
         }
         when (parts.first()) {
@@ -509,6 +580,10 @@ class MainActivity : AppCompatActivity() {
         appendLog("$ $trimmed\n")
 
         when {
+            trimmed == "setup-py" || trimmed == "py-setup" -> {
+                setupPythonEnvironment()
+                return
+            }
             trimmed == "cd" || trimmed.startsWith("cd ") -> {
                 val arg = if (trimmed == "cd") "" else trimmed.removePrefix("cd ").trim()
                 handleCdCommand(arg)
@@ -602,7 +677,7 @@ class MainActivity : AppCompatActivity() {
                 val cmd = customAliases[name]
                 if (cmd != null) {
                     appendLog("[Alias] Running '$name': $cmd\n")
-                    sendRaw((cmd + "\n").toByteArray(Charsets.UTF_8))
+                    runDirectShellCommand(cmd)
                 } else {
                     appendLog("[Alias] Not found: '$name'\n")
                 }
@@ -777,17 +852,18 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             trimmed == "venv-on" -> {
-                val venvActivate = if (File(homeDir, "venv/bin/activate").exists()) {
-                    ". \"${homeDir.absolutePath}/venv/bin/activate\" && export PYTHONUNBUFFERED=1"
+                val venvCmd = if (File(homeDir, "venv/bin/python3").exists()) {
+                    "export PATH='${homeDir.absolutePath}/venv/bin:\$PATH' PYTHONUNBUFFERED=1"
                 } else {
-                    "python3 -m venv \"${homeDir.absolutePath}/venv\" && . \"${homeDir.absolutePath}/venv/bin/activate\" && export PYTHONUNBUFFERED=1"
+                    "python3 -m venv '${homeDir.absolutePath}/venv' && export PATH='${homeDir.absolutePath}/venv/bin:\$PATH' PYTHONUNBUFFERED=1"
                 }
-                sendRaw((venvActivate + "\n").toByteArray(Charsets.UTF_8))
+                runDirectShellCommand(venvCmd)
                 return
             }
             trimmed == "lang-help" -> {
                 appendLog(
                     "\n[NightShade Term by vyacheslav20k — Full Help]\n" +
+                        "  Pydroid setup        : setup-py / SETUP PY\n" +
                         "  Python auto-deps run : python main.py / runpy <file.py> / actpy <file.py>\n" +
                         "  WakeLock & Session   : wakelock-on, wakelock-off (also in notification bar)\n" +
                         "  Tabs                 : tab-new, tab-rename <name>, tab-1..9\n" +
@@ -824,10 +900,10 @@ class MainActivity : AppCompatActivity() {
                 val target = trimmed.removePrefix("runjs ").trim()
                 "node \"$target\""
             }
-            else -> raw
+            else -> trimmed
         }
 
-        sendRaw((mappedCommand + "\n").toByteArray(Charsets.UTF_8))
+        runDirectShellCommand(mappedCommand)
     }
 
     private fun mapModuleToPipPackage(modName: String): String {
@@ -854,12 +930,7 @@ class MainActivity : AppCompatActivity() {
                     .start().waitFor()
             }
 
-            val pyBin = if (File("${prefixDir.absolutePath}/bin/python3").exists()) {
-                "${prefixDir.absolutePath}/bin/python3"
-            } else {
-                "python3"
-            }
-
+            val pyBin = findPythonBinary() ?: "python3"
             val triedPackages = mutableSetOf<String>()
             val maxRetries = 4
 
@@ -867,9 +938,7 @@ class MainActivity : AppCompatActivity() {
                 appendToTab(originTab, "[PyRunner] Running: $pyBin -u $scriptSpec (attempt $attempt/$maxRetries)\n")
                 val proc = ProcessBuilder(
                     "/system/bin/sh", "-c",
-                    "export PATH='${prefixDir.absolutePath}/bin:/system/bin:/system/xbin' " +
-                        "LD_LIBRARY_PATH='${prefixDir.absolutePath}/lib' " +
-                        "HOME='${homeDir.absolutePath}' TMPDIR='${prefixDir.absolutePath}/tmp' PYTHONUNBUFFERED=1; $pyBin -u $scriptSpec"
+                    buildEnvPrefix() + "$pyBin -u $scriptSpec"
                 )
                     .directory(if (workDir.exists()) workDir else homeDir)
                     .redirectErrorStream(true)
@@ -901,9 +970,7 @@ class MainActivity : AppCompatActivity() {
                         val extraIndexes = mirrors.drop(1).joinToString(" ") { "--extra-index-url \"$it\"" }
                         val pipProc = ProcessBuilder(
                             "/system/bin/sh", "-c",
-                            "export PATH='${prefixDir.absolutePath}/bin:/system/bin:/system/xbin' " +
-                                "LD_LIBRARY_PATH='${prefixDir.absolutePath}/lib' " +
-                                "HOME='${homeDir.absolutePath}' TMPDIR='${prefixDir.absolutePath}/tmp'; " +
+                            buildEnvPrefix() +
                                 "$pyBin -m pip install --break-system-packages --index-url \"$primaryIndex\" $extraIndexes \"$pipPkg\""
                         ).redirectErrorStream(true).start()
 
@@ -939,6 +1006,7 @@ class MainActivity : AppCompatActivity() {
             "\n[SysInfo — NightShade Term by vyacheslav20k]\n" +
                 "  Home:   ${homeDir.absolutePath}\n" +
                 "  Prefix: ${prefixDir.absolutePath}\n" +
+                "  Python: ${findPythonBinary() ?: "not found"}\n" +
                 "  Cwd:    ${currentTab().currentDir}\n" +
                 "  Tabs:   ${tabs.size} (active: ${currentTab().title})\n" +
                 "  WakeLock: ${if (TermuxStyleService.isWakeLockHeld) "HELD" else "OFF"}\n" +
@@ -951,7 +1019,7 @@ class MainActivity : AppCompatActivity() {
         stopWatchTask()
         appendLog("[Watch] Every ${seconds}s running: $command (use 'watch-stop' or CTRL+C to stop)\n")
         activeWatchTask = watchScheduler.scheduleAtFixedRate({
-            sendRaw((command + "\n").toByteArray(Charsets.UTF_8))
+            runDirectShellCommand(command)
         }, 0, seconds, TimeUnit.SECONDS)
     }
 
@@ -969,24 +1037,17 @@ class MainActivity : AppCompatActivity() {
         }
         val primaryIndex = mirrors.first()
         val extraIndexes = mirrors.drop(1).joinToString(" ") { "--extra-index-url \"$it\"" }
-        val pyBin = if (File("${prefixDir.absolutePath}/bin/python3").exists()) {
-            "${prefixDir.absolutePath}/bin/python3"
-        } else {
-            "python3"
-        }
 
         appendToTab(originTab, "[PyRepo] Installing '$pkgSpec' via mirrors...\n")
         thread {
             try {
-                val cmd =
-                    "export PATH='${prefixDir.absolutePath}/bin:/system/bin:/system/xbin' " +
-                        "LD_LIBRARY_PATH='${prefixDir.absolutePath}/lib' " +
-                        "HOME='${homeDir.absolutePath}' TMPDIR='${prefixDir.absolutePath}/tmp'; " +
-                        "if ! command -v \"$pyBin\" >/dev/null 2>&1; then " +
-                        "  echo '[pip] ERROR: python3 not found in PATH or PREFIX/bin. Run: pkg install python'; " +
-                        "  exit 127; " +
-                        "fi; " +
-                        "\"$pyBin\" -m pip install --break-system-packages --index-url \"$primaryIndex\" $extraIndexes $pkgSpec"
+                val pyBin = findPythonBinary() ?: "python3"
+                val cmd = buildEnvPrefix() +
+                    "if ! command -v \"$pyBin\" >/dev/null 2>&1; then " +
+                    "  echo '[pip] ERROR: python3 not found. Run: setup-py or pkg install python'; " +
+                    "  exit 127; " +
+                    "fi; " +
+                    "\"$pyBin\" -m pip install --break-system-packages --index-url \"$primaryIndex\" $extraIndexes $pkgSpec"
 
                 val proc = ProcessBuilder("/system/bin/sh", "-c", cmd)
                     .directory(homeDir)
@@ -1222,6 +1283,7 @@ class MainActivity : AppCompatActivity() {
 
                 val dataTar = extractDir.listFiles()?.firstOrNull { it.name.startsWith("data.tar.") }
                 if (dataTar != null) {
+                    val stagedDir = File(extractDir, "staged").apply { mkdirs() }
                     val tarFlags = when {
                         dataTar.name.endsWith(".xz") -> "-xJf"
                         dataTar.name.endsWith(".gz") -> "-xzf"
@@ -1230,10 +1292,17 @@ class MainActivity : AppCompatActivity() {
                     }
                     val untar = ProcessBuilder(
                         "/system/bin/sh", "-c",
-                        "tar $tarFlags '${dataTar.absolutePath}' -C '${prefixDir.absolutePath}' --strip-components=2 2>/dev/null || " +
-                            "tar $tarFlags '${dataTar.absolutePath}' -C '${prefixDir.absolutePath}' 2>/dev/null"
+                        "tar $tarFlags '${dataTar.absolutePath}' -C '${stagedDir.absolutePath}' 2>/dev/null || true"
                     ).redirectErrorStream(true).start()
                     untar.waitFor()
+
+                    val termuxUsr = File(stagedDir, "data/data/com.termux/files/usr")
+                    val sourceRoot = if (termuxUsr.exists()) termuxUsr else stagedDir
+                    ProcessBuilder(
+                        "/system/bin/sh", "-c",
+                        "cp -rn '${sourceRoot.absolutePath}/.' '${prefixDir.absolutePath}/' 2>/dev/null || " +
+                            "cp -r '${sourceRoot.absolutePath}/.' '${prefixDir.absolutePath}/' 2>/dev/null || true"
+                    ).redirectErrorStream(true).start().waitFor()
                 }
                 extractDir.deleteRecursively()
             } else if (archiveFile.name.endsWith(".tar.gz") || archiveFile.name.endsWith(".tgz")) {
